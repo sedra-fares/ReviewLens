@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Dataset and generated files
+data/*
+!data/samples/
+!data/.gitkeep
+data/samples/*
+!data/samples/.gitkeep
+
+# Logs
+*.log
+
+# Spark
+spark-warehouse/
+metastore_db/
+
+# OS
+.DS_Store
+Thumbs.db
