@@ -1,36 +1,71 @@
-from datasets import load_dataset
 from pathlib import Path
-import json
+import pandas as pd
 
-SAMPLE_SIZE = 50_000
-
-# Define the output file path
+# Define the dataset path
 ROOT = Path(__file__).resolve().parents[1]
 RAW_PATH = ROOT / "data" / "raw" / "electronics_sample.jsonl"
 
-# Ensure the output directory exists
-RAW_PATH.parent.mkdir(parents=True, exist_ok=True)
+# Load the saved dataset
+df = pd.read_json(RAW_PATH, lines=True, convert_dates=False)
 
-# Load the Electronics dataset
-dataset = load_dataset(
-    "json",
-    data_files="https://mcauleylab.ucsd.edu/public_datasets/data/amazon_2023/raw/review_categories/Electronics.jsonl.gz",
-    split="train",
-    streaming=True
+# 1. Dataset dimensions
+print("\n===== Dataset Shape =====")
+print(f"Rows: {df.shape[0]:,}")
+print(f"Columns: {df.shape[1]}")
+
+# 2. Column names
+print("\n===== Columns =====")
+print(df.columns.tolist())
+
+# 3. Data types
+print("\n===== Data Types =====")
+print(df.dtypes)
+
+# 4. Missing values
+print("\n===== Missing Values =====")
+print(df.isnull().sum())
+
+# 5. Empty review texts
+print("\n===== Empty Review Texts =====")
+print(df["text"].fillna("").str.strip().eq("").sum())
+
+# 6. Duplicate reviews
+print("\n===== Duplicate Reviews =====")
+print(df.duplicated(
+    subset=["user_id", "asin", "timestamp", "text"]
+).sum())
+
+# 7. Rating distribution
+print("\n===== Rating Distribution =====")
+print(df["rating"].value_counts().sort_index())
+
+# 8. Customer and product diversity
+print("\n===== Dataset Diversity =====")
+print(f"Unique customers: {df['user_id'].nunique():,}")
+print(f"Unique products: {df['asin'].nunique():,}")
+print(f"Unique parent products: {df['parent_asin'].nunique():,}")
+
+# 9. Timestamp exploration
+dates = pd.to_datetime(
+    df["timestamp"],
+    unit="ms",
+    utc=True,
+    errors="coerce"
 )
 
-# Retrieve and save 50,000 reviews
-print("Retrieving Electronics reviews...")
+print("\n===== Review Date Range =====")
+print(f"Earliest review: {dates.min()}")
+print(f"Latest review: {dates.max()}")
+print(f"Invalid timestamps: {dates.isna().sum()}")
 
-count = 0
+# 10. Reviews per year
+print("\n===== Reviews Per Year =====")
+print(dates.dt.year.value_counts().sort_index())
 
-with open(RAW_PATH, "w", encoding="utf-8") as file:
-    for review in dataset.take(SAMPLE_SIZE):
-        file.write(json.dumps(review, ensure_ascii=False) + "\n")
-        count += 1
+# 11. Most reviewed products
+print("\n===== Top 10 Reviewed Products =====")
+print(df["parent_asin"].value_counts().head(10))
 
-        if count % 5000 == 0:
-            print(f"Saved {count:,} reviews")
-
-print(f"\nTotal reviews saved: {count:,}")
-print(f"Dataset saved to: {RAW_PATH}")
+# 12. Chronological order
+print("\n===== Chronological Order =====")
+print(f"Already sorted by timestamp: {dates.is_monotonic_increasing}")
