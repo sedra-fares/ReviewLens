@@ -1,2 +1,47 @@
+
 services:
-  
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: reviewlens-kafka
+
+    # Expose Kafka to local applications
+    ports:
+      - "127.0.0.1:9092:9092"
+
+    environment:
+      # Single Kafka node in KRaft mode
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # Broker and controller listeners
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+
+      # Address advertised to clients
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+
+      # Controller configuration
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+
+      # Listener security configuration
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Replication settings for a single broker
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      # Require explicit topic creation
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+      # Store Kafka data in persistent storage
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+    # Mount the persistent volume
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+
+# Declare the named Docker volume
+volumes:
+  kafka_data:
