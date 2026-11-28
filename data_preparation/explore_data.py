@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RAW_PATH = ROOT / "data" / "raw" / "electronics_sample.jsonl"
 
 # Load the saved dataset
-df = pd.read_json(RAW_PATH, lines=True, convert_dates=False)
+df = pd.read_json(RAW_PATH, lines=True, dtype=False)
 
 # 1. Dataset dimensions
 print("\n===== Dataset Shape =====")
