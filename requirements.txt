@@ -2,3 +2,5 @@ datasets
 pandas
 aiohttp
 requests
+kafka-python==3.0.13
+python-dotenv

@@ -218,7 +218,17 @@ final_columns = [
 df = df[final_columns]
 
 
-# 12. Save the cleaned dataset
+# 12. Sort reviews chronologically for Kafka replay
+# Oldest reviews come first
+df = df.sort_values(
+    by="timestamp",
+    ascending=True,
+    kind="stable"
+).reset_index(drop=True)
+
+print("Reviews sorted chronologically.")
+
+# 13. Save the cleaned dataset
 df.to_json(
     PROCESSED_PATH,
     orient="records",
