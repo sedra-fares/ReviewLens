@@ -33,3 +33,10 @@ metastore_db/
 # OS
 .DS_Store
 Thumbs.db
+
+# Scala / sbt
+target/
+project/target/
+project/project/
+.bsp/
+.metals/

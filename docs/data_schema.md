@@ -87,9 +87,9 @@ The `images` field from the original dataset is intentionally excluded.
 
 **Processed dataset:** `data/processed/electronics_cleaned.jsonl`
 
-**Cleaning script:** `data_preparation/clean_data.py`
+**Cleaning script:** `../data_download`
 
-**Validation script:** `data_preparation/validate_data.py`
+**Validation script:** `../data_download`
 
 The latest local validation confirmed that all **49,991 processed reviews** satisfy the implemented schema checks, with no invalid records.
 
