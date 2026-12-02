@@ -1,0 +1,269 @@
+
+package reviewlens.preparation
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.SparkSession
+
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
+import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
+
+object ValidateData {
+
+  def main(args: Array[String]): Unit = {
+
+    val spark = SparkSession.builder()
+      .appName("ReviewLens - Data Validation")
+      .master("local[*]")
+      .config("spark.sql.session.timeZone", "UTC")
+      .getOrCreate()
+
+    spark.sparkContext.setLogLevel("ERROR")
+
+    val inputPath = "data/processed/scala_cleaned_output"
+
+    try {
+      println("Validating Scala cleaned dataset...\n")
+
+      // Read each JSONL record with Spark.
+      // Assign line numbers for error reporting and ordering checks.
+      val results = spark.read
+        .textFile(inputPath)
+        .rdd
+        .zipWithIndex()
+        .mapPartitions { partition =>
+
+          val mapper = new ObjectMapper()
+
+          val expectedFields = Set(
+            "review_id", "asin", "parent_asin",
+            "user_id", "rating", "title", "text",
+            "timestamp", "review_datetime",
+            "helpful_vote", "verified_purchase"
+          )
+
+          val formatter = DateTimeFormatter
+            .ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'")
+            .withZone(ZoneOffset.UTC)
+
+          // Match Python's Unicode-aware whitespace normalization.
+          def normalize(text: String): String =
+            text.replaceAll("(?U)\\s+", " ").trim
+
+          partition.map { case (line, index) =>
+
+            val issues = ArrayBuffer[String]()
+
+            var reviewId = ""
+            var timestamp = -1L
+
+            try {
+              val review = mapper.readTree(line)
+
+              if (review == null || !review.isObject) {
+                issues += "Record is not a JSON object"
+
+              } else {
+
+                // 1. Exact schema
+                val fields = review.fieldNames().asScala.toSet
+
+                if (fields != expectedFields) {
+                  issues += "Incorrect schema"
+                }
+
+                // 2. Review ID
+                val idNode = review.get("review_id")
+
+                if (
+                  idNode == null ||
+                    !idNode.isTextual ||
+                    !idNode.asText().matches("[0-9a-f]{64}")
+                ) {
+                  issues += "Invalid review ID"
+                } else {
+                  reviewId = idNode.asText()
+                }
+
+                // 3. Essential strings
+                Seq("asin", "parent_asin", "user_id", "text")
+                  .foreach { field =>
+
+                    val node = review.get(field)
+
+                    if (
+                      node == null ||
+                        !node.isTextual ||
+                        normalize(node.asText()).isEmpty
+                    ) {
+                      issues += s"Invalid $field"
+                    }
+                  }
+
+                // 4. Rating
+                val rating = review.get("rating")
+
+                if (
+                  rating == null ||
+                    !rating.isIntegralNumber ||
+                    !rating.canConvertToLong ||
+                    rating.longValue() < 1 ||
+                    rating.longValue() > 5
+                ) {
+                  issues += "Invalid rating"
+                }
+
+                // 5. Timestamp and UTC datetime
+                val timeNode = review.get("timestamp")
+                val datetimeNode = review.get("review_datetime")
+
+                if (
+                  timeNode == null ||
+                    !timeNode.isIntegralNumber ||
+                    !timeNode.canConvertToLong ||
+                    timeNode.longValue() < 0
+                ) {
+                  issues += "Invalid timestamp"
+
+                } else {
+                  timestamp = timeNode.longValue()
+
+                  try {
+                    val expectedDatetime = formatter.format(
+                      Instant.ofEpochMilli(timestamp)
+                    )
+
+                    if (
+                      datetimeNode == null ||
+                        !datetimeNode.isTextual ||
+                        datetimeNode.asText() != expectedDatetime
+                    ) {
+                      issues += "Timestamp and datetime mismatch"
+                    }
+
+                  } catch {
+                    case _: java.time.DateTimeException =>
+                      issues += "Invalid datetime"
+                  }
+                }
+
+                // 6. Helpful votes
+                val votes = review.get("helpful_vote")
+
+                if (
+                  votes == null ||
+                    (!votes.isNull && (
+                      !votes.isIntegralNumber ||
+                        !votes.canConvertToLong ||
+                        votes.longValue() < 0
+                      ))
+                ) {
+                  issues += "Invalid helpful votes"
+                }
+
+                // 7. Verified purchase
+                val verified = review.get("verified_purchase")
+
+                if (verified == null || !verified.isBoolean) {
+                  issues += "Invalid verified purchase"
+                }
+
+                // 8. Text normalization
+                Seq("title", "text").foreach { field =>
+                  val node = review.get(field)
+
+                  if (node == null || !node.isTextual) {
+                    issues += s"Invalid $field"
+
+                  } else if (node.asText() != normalize(node.asText())) {
+                    issues += s"Unnormalized $field"
+                  }
+                }
+              }
+
+            } catch {
+              case _: com.fasterxml.jackson.core.JsonProcessingException =>
+                issues += "Invalid JSON"
+            }
+
+            // Line number, ID, timestamp, validation issues
+            (index + 1L, reviewId, timestamp, issues.toList)
+          }
+        }
+        .cache()
+
+      // 9. Count valid and invalid records
+      val total = results.count()
+
+      val invalid = results.filter {
+        case (_, _, _, issues) => issues.nonEmpty
+      }
+
+      val invalidCount = invalid.count()
+
+      // 10. Check duplicate review IDs
+      val ids = results
+        .map(_._2)
+        .filter(_.nonEmpty)
+
+      val idCount = ids.count()
+      val uniqueIds = ids.distinct().count()
+
+      val duplicateIds = idCount - uniqueIds
+
+      // 11. Check chronological order.
+      // CleanData writes one part file, so line order is defined.
+      val current = results.map {
+        case (lineNumber, _, timestamp, _) =>
+          (lineNumber, timestamp)
+      }
+
+      val previous = results.map {
+        case (lineNumber, _, timestamp, _) =>
+          (lineNumber + 1L, timestamp)
+      }
+
+      val outOfOrder = current.join(previous)
+        .filter {
+          case (_, (now, before)) => now < before
+        }
+        .count()
+
+      // 12. Report results
+      println("===== Validation Summary =====")
+      println(s"Total reviews: $total")
+      println(s"Unique valid review IDs: $uniqueIds")
+      println(s"Records passing field checks: ${total - invalidCount}")
+      println(s"Invalid records: $invalidCount")
+      println(s"Duplicate review IDs: $duplicateIds")
+      println(s"Out-of-order transitions: $outOfOrder")
+
+      if (
+        total > 0 &&
+          invalidCount == 0 &&
+          duplicateIds == 0 &&
+          outOfOrder == 0
+      ) {
+        println("\nSUCCESS: All validation checks passed.")
+
+      } else {
+        println("\nFAILED: Validation errors detected.")
+
+        invalid.take(5).foreach {
+          case (lineNumber, _, _, issues) =>
+            println(s"Line $lineNumber: ${issues.mkString(", ")}")
+        }
+
+        throw new IllegalStateException(
+          "Cleaned dataset validation failed"
+        )
+      }
+
+      results.unpersist()
+
+    } finally {
+      spark.stop()
+    }
+  }
+}
