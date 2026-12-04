@@ -1,4 +1,3 @@
-
 package reviewlens.streaming
 
 import org.apache.spark.sql.SparkSession
@@ -7,6 +6,8 @@ import org.apache.spark.sql.functions._
 object KafkaStreamConsumer {
 
   def main(args: Array[String]): Unit = {
+
+    val topic = args.headOption.getOrElse("reviews")
 
     // 1. Create Spark session
     val spark = SparkSession.builder()
@@ -21,7 +22,7 @@ object KafkaStreamConsumer {
     val kafkaDF = spark.readStream
       .format("kafka")
       .option("kafka.bootstrap.servers", "localhost:9092")
-      .option("subscribe", "reviews")
+      .option("subscribe", topic)
       .option("startingOffsets", "latest")
       .load()
 
@@ -40,17 +41,20 @@ object KafkaStreamConsumer {
       )
       .select("review.*")
 
-    // 5. Display the parsed schema
-    reviewsDF.printSchema()
+    // 5. Validate parsed reviews
+    val validReviewsDF = ReviewValidator.validate(reviewsDF)
 
-    // 6. Display parsed reviews in the console
-    val query = reviewsDF.writeStream
+    // 6. Display the schema
+    validReviewsDF.printSchema()
+
+    // 7. Display valid reviews in the console
+    val query = validReviewsDF.writeStream
       .format("console")
       .outputMode("append")
       .option("truncate", "true")
       .start()
 
-    // 7. Keep the streaming application running
+    // 8. Keep the streaming application running
     query.awaitTermination()
   }
 }
