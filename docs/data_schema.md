@@ -83,13 +83,40 @@ The following record comes from the cleaned Electronics dataset:
 
 The `images` field from the original dataset is intentionally excluded.
 
+### Spark Streaming Implementation
+
+The review schema is implemented in:
+
+- `src/main/scala/reviewlens/streaming/ReviewSchema.scala`
+
+Streaming validation is implemented in:
+
+- `src/main/scala/reviewlens/streaming/ReviewValidator.scala`
+
+Spark parses incoming JSON using from_json and converts
+review_datetime into TimestampType using UTC.
+
+Spark JSON parsing may produce nullable columns even when
+the agreed schema defines fields as non-nullable.
+
+The streaming validator explicitly checks:
+- Non-null required fields.
+- Ratings between 1 and 5.
+- Nonempty review text.
+
+Invalid records are filtered before downstream processing.
+
+The streaming validator currently implements basic validation.
+Full data contract enforcement remains part of the data
+preparation and validation process.
+
 ## 7. Implementation and Validation
 
 **Processed dataset:** `data/processed/electronics_cleaned.jsonl`
 
-**Cleaning script:** `../data_download`
+**Cleaning script:** `src/main/scala/reviewlens/preparation/CleanData.scala`
 
-**Validation script:** `../data_download`
+**Validation script:** `src/main/scala/reviewlens/preparation/ValidateData.scala`
 
 The latest local validation confirmed that all **49,991 processed reviews** satisfy the implemented schema checks, with no invalid records.
 
