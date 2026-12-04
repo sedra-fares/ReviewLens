@@ -24,8 +24,15 @@ The system combines batch processing and simulated real-time streaming to identi
 
 ### 3.2 Spark Structured Streaming
 
-- Consume review events from Kafka.
-- Parse and validate incoming records.
+Implemented:
+- Consume review events from Kafka using Scala.
+- Support configurable Kafka topic selection.
+- Parse incoming JSON using the agreed review schema.
+- Convert review_datetime into Spark TimestampType.
+- Validate incoming reviews before downstream processing.
+- Filter invalid review records.
+
+Planned:
 - Integrate AI enrichment with the streaming pipeline.
 - Perform event-time windowed aggregations.
 - Apply watermarks to handle late-arriving events.
@@ -119,7 +126,9 @@ All team members collaborate on integration, testing, documentation, and underst
 
 ## 5. Design Principles
 
-- Maintain a modular Python codebase.
+- Maintain a modular Python and Scala codebase.
+- Use Scala for Spark-based data processing.
+- Use Python for the Kafka Producer and AI components.
 - Use shared data schemas and component interfaces.
 - Keep configuration separate from implementation.
 - Do not commit credentials or large datasets.
@@ -127,20 +136,19 @@ All team members collaborate on integration, testing, documentation, and underst
 - Prioritize a working end-to-end pipeline before advanced features.
 - Make the system reproducible through documented setup instructions.
 
-## 6. Decisions Pending
+### 6.Finalized Decisions
 
-The following decisions must be finalized during implementation planning:
-
-- Python, Spark, and dependency versions.
-- Kafka topic names.
-- Streaming replay rate.
-- Event-time strategy, window duration, and watermark delay.
-- AI model selection.
-- Similarity and issue discovery thresholds.
-- AI enrichment integration strategy.
-- MongoDB collection schemas.
-- CMS and HLL parameters.
-- Checkpointing and duplicate prevention strategy.
+- Scala version: 2.13.18.
+- Spark version: 4.2.0.
+- Java version: 21.
+- sbt version: 1.11.7.
+- Kafka version: 3.9.1.
+- Main Kafka topic: reviews.
+- Testing Kafka topic: reviews_test.
+- Default replay rate: 10 reviews per second.
+- Event-time field: review_datetime.
+- Spark session timezone: UTC.
+- Invalid streaming records are filtered before downstream processing.
 
 ## 7. Architecture Status
 

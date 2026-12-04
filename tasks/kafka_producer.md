@@ -24,7 +24,7 @@ Python Kafka Producer
 Kafka Topic: reviews
           |
           v
-Spark Structured Streaming (Next Stage)
+Spark Structured Streaming
 ```
 
 ## 3. Technologies
@@ -260,4 +260,14 @@ All 164 messages were accounted for in Kafka, the producer connection was closed
 
 ## 13. Next Stage
 
-Integrate Spark Structured Streaming to consume reviews from Kafka, deserialize JSON messages, process event timestamps, and perform stateful window-based aggregations using watermarks.
+Spark Structured Streaming integration has been implemented
+and tested successfully.
+
+The consumer reads Kafka messages, parses JSON records
+using the agreed schema, and filters invalid reviews.
+
+See [Spark Structured Streaming](spark_streaming.md)
+for implementation and testing details.
+
+The next stage is event-time processing, window-based
+aggregations, and watermarking.
