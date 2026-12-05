@@ -41,7 +41,16 @@ services:
     # Mount the persistent volume
     volumes:
       - kafka_data:/var/lib/kafka/data
+  mongodb:
+    image: mongo:7.0
+    container_name: reviewlens-mongodb
 
+    ports:
+      - "127.0.0.1:27017:27017"
+
+    volumes:
+      - mongodb_data:/data/db
 # Declare the named Docker volume
 volumes:
   kafka_data:
+  mongodb_data:
