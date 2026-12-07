@@ -2,6 +2,7 @@ package reviewlens
 
 import org.mongodb.scala._
 import org.mongodb.scala.bson.Document
+import org.mongodb.scala.model.{IndexOptions, Indexes, ReplaceOptions}
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -26,13 +27,26 @@ object MongoDBSetup {
     try {
       val collections = Await.result(
         database.listCollectionNames().toFuture(),
-        10.seconds
+        60.seconds
       )
 
       println("Successfully connected to MongoDB Atlas!")
       println("Database: reviewlens")
       println("Collections:")
       collections.foreach(println)
+
+      // Create a unique index on review_id
+      Await.result(
+        reviewsCollection
+          .createIndex(
+            Indexes.ascending("review_id"),
+            IndexOptions().unique(true)
+          )
+          .toFuture(),
+        10.seconds
+      )
+
+      println("Unique index on review_id created successfully!")
 
       // Test review
       val testReview = Document(
@@ -43,22 +57,21 @@ object MongoDBSetup {
         "is_test" -> true
       )
 
-      // Avoid duplicate test records
-      Await.result(
+      // Upsert test review to avoid duplicates
+      val upsertResult = Await.result(
         reviewsCollection
-          .deleteOne(Document("review_id" -> "scala_mongodb_test_001"))
+          .replaceOne(
+            Document("review_id" -> "scala_mongodb_test_001"),
+            testReview,
+            ReplaceOptions().upsert(true)
+          )
           .toFuture(),
         10.seconds
       )
 
-      // Insert review
-      val insertResult = Await.result(
-        reviewsCollection.insertOne(testReview).toFuture(),
-        10.seconds
-      )
-
-      println("Test review inserted successfully!")
-      println(s"Inserted ID: ${insertResult.getInsertedId}")
+      println("Test review upserted successfully!")
+      println(s"Matched count: ${upsertResult.getMatchedCount}")
+      println(s"Upserted ID: ${upsertResult.getUpsertedId}")
 
     } catch {
       case e: Exception =>

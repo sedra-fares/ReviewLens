@@ -5,6 +5,7 @@ import org.apache.spark.sql.functions._
 
 import org.mongodb.scala._
 import org.mongodb.scala.bson.Document
+import org.mongodb.scala.model.{ReplaceOneModel, ReplaceOptions}
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -29,7 +30,7 @@ object KafkaStreamConsumer {
       .format("kafka")
       .option("kafka.bootstrap.servers", "localhost:9092")
       .option("subscribe", topic)
-      .option("startingOffsets", "earliest")
+      .option("startingOffsets", "latest")
       .load()
 
     // 3. Convert Kafka value to JSON string
@@ -90,13 +91,24 @@ object KafkaStreamConsumer {
 
                     if (documents.nonEmpty) {
 
-                      Await.result(
-                        collection.insertMany(documents).toFuture(),
+                      val operations = documents.map { document =>
+                        new ReplaceOneModel[Document](
+                          Document("review_id" -> document.get("review_id")),
+                          document,
+                          ReplaceOptions().upsert(true)
+                        )
+                      }
+
+                      val bulkResult = Await.result(
+                        collection.bulkWrite(operations).toFuture(),
                         30.seconds
                       )
 
                       println(
-                        s"Inserted ${documents.size} reviews into MongoDB Atlas"
+                        s"Processed ${documents.size} reviews using upsert. " +
+                          s"Matched: ${bulkResult.getMatchedCount}, " +
+                          s"Modified: ${bulkResult.getModifiedCount}, " +
+                          s"Upserted: ${bulkResult.getUpserts.size}"
                       )
                     }
                   }
@@ -111,7 +123,10 @@ object KafkaStreamConsumer {
       )
       .option(
         "checkpointLocation",
-        "data/checkpoints/reviews_debug"
+        sys.env.getOrElse(
+          "SPARK_CHECKPOINT_LOCATION",
+          "data/checkpoints/reviews"
+        )
       )
       .start()
     println("Kafka stream started!")
