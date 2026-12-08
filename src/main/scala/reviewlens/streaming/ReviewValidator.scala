@@ -8,6 +8,7 @@ object ReviewValidator {
   // Define validation rules
   val isValid: Column =
     col("review_id").isNotNull &&
+      length(trim(col("review_id"))) > 0 &&
       col("asin").isNotNull &&
       col("parent_asin").isNotNull &&
       col("user_id").isNotNull &&
