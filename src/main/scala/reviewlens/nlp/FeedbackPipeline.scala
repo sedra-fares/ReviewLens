@@ -8,6 +8,7 @@ import java.util.{HexFormat, Locale}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import reviewlens.nlp.aos.{T5Jvm, T5Projection}
 import reviewlens.nlp.sentiment.ReviewSentiment
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /** Defines the enriched review contract and the rules shared by serving and offline
@@ -21,7 +22,7 @@ object FeedbackPipeline {
       aliases: Map[String,String] = defaultAliases, graphs: Path = T5Jvm.assets,
       tokenizer: Path = T5Jvm.source.resolve("tokenizer.json"),
       amazonModel: String = s"target/sentiment-downloads/${ReviewSentiment.Amazon}_$AmazonRevision") {
-    require(threads > 0 && batchSize > 0 && maxBatchRows >= batchSize)
+    require(threads > 0 && batchSize > 0 && maxBatchRows >= batchSize && maxBatchRows < Int.MaxValue)
   }
   def fromEnvironment(env: Map[String,String] = sys.env): Settings = {
     def integer(name: String, default: Int): Int = env.get(name).fold(default)(_.toInt)
@@ -51,11 +52,10 @@ object FeedbackPipeline {
       extraction_status: String, fallback_reason: Option[String], model_version: String)
   final case class Enriched(review: Original, nlp_text: String, extraction_status: String, t5_status: String,
       fallback_status: String, fallback_reason: Option[String], input_truncated: Boolean, feedback: Seq[Feedback])
-  private[nlp] final case class Prepared(review: Original, text: String, arrival: Option[Long] = None,
-      language: Option[String] = None)
+  private[nlp] final case class Prepared(review: Original, text: String, arrival: Option[Long] = None)
   private[nlp] final case class Evidence(status: String, truncated: Boolean, projection: T5Projection.Projection,
       raw: String, retainedText: String = "")
-  private[nlp] final case class Batch(records: Vector[Enriched], evidence: Vector[Evidence], fallbackRows: Int,
+  private[reviewlens] final case class Batch(records: Vector[Enriched], fallbackRows: Int,
       t5Seconds: Double, fallbackSeconds: Double, arrivals: Vector[Long])
   private[nlp] val EmptyProjection = T5Projection.Projection(Vector.empty,Vector.empty,Vector.empty)
 
@@ -63,7 +63,7 @@ object FeedbackPipeline {
     TextPreprocessor.normalizeWhitespace(value).toLowerCase(Locale.ROOT)
 
   /** Copies the input contract and preprocesses the body for live Kafka rows.
-    * Offline callers may supply previously prepared text and language information.
+    * Offline callers may supply previously prepared text.
     */
   private[nlp] def prepare(row: Row): Prepared = {
     val original = Original(row.getAs[String]("review_id"), row.getAs[String]("asin"), row.getAs[String]("parent_asin"),
@@ -72,8 +72,7 @@ object FeedbackPipeline {
       Option(row.getAs[java.lang.Long]("helpful_vote")).map(_.longValue), row.getAs[Boolean]("verified_purchase"))
     val fields = row.schema.fieldNames.toSet
     Prepared(original, if (fields("nlp_text")) row.getAs[String]("nlp_text") else TextPreprocessor.preprocess(original.text),
-      Option.when(fields("_arrival_ms"))(row.getAs[Long]("_arrival_ms")),
-      if (fields("language_code")) Option(row.getAs[String]("language_code")) else None)
+      Option.when(fields("_arrival_ms"))(row.getAs[Long]("_arrival_ms")))
   }
 
   private[nlp] def fallbackReason(evidence: Evidence): String =
@@ -83,13 +82,12 @@ object FeedbackPipeline {
     else "no_retained_feature_opinion"
 
   /** In serving mode, select usable text with zero retained T5 opinions, including
-    * failed T5 inference. The previous flag exists for historical benchmark replay.
+    * failed T5 inference.
     */
-  private[nlp] def fallbackIndices(evidence: Vector[Evidence], previous: Boolean = false): Vector[Int] =
+  private[nlp] def fallbackIndices(evidence: Vector[Evidence]): Vector[Int] =
     evidence.indices.filter { i =>
       val row = evidence(i)
-      row.status != "empty_text" && row.status != "language_not_accepted" &&
-        (previous || row.projection.retained.isEmpty)
+      row.status != "empty_text" && row.projection.retained.isEmpty
     }.toVector
 
   /** Builds an output even when neither model produces a usable label.
@@ -106,7 +104,7 @@ object FeedbackPipeline {
         t.target.map(_.start),t.target.map(_.end),t.evidence.map(_.start),t.evidence.map(_.end),
         "classified",None,T5Jvm.revision)
     }
-    val reason = Option.when(features.isEmpty && evidence.status != "language_not_accepted")(fallbackReason(evidence))
+    val reason = Option.when(features.isEmpty)(fallbackReason(evidence))
     val general = if (features.nonEmpty) Vector.empty else fallback.filter(Set("positive","negative")).toVector.map { label =>
       // Hash the review ID and general scope so the record can be retried or upserted.
       // Feature IDs come from T5Projection and include both spans and the polarity.
@@ -128,7 +126,7 @@ object FeedbackPipeline {
     import spark.implicits._
     val model = new T5Jvm(settings.threads, graphDirectory = settings.graphs, tokenizerFile = settings.tokenizer)
     try {
-      val amazon = ReviewSentiment.load(Seq("" -> "").toDF("review_key","nlp_text"),Some(settings.amazonModel))
+      val amazon = ReviewSentiment.load(Seq("" -> "").toDF("review_key","nlp_text"),settings.amazonModel)
       new FeedbackPipeline(spark,settings,model,amazon)
     } catch { case NonFatal(error) => model.close(); throw error }
   }
@@ -141,25 +139,25 @@ final class FeedbackPipeline private (spark: SparkSession, val settings: Feedbac
     model: T5Jvm, amazon: ReviewSentiment) extends AutoCloseable {
   import FeedbackPipeline._
 
-  /** Returns one envelope for each accepted input row, including empty feedback. */
-  def enrich(batch: DataFrame): Vector[Enriched] = process(batch).records
-
-  private[nlp] def process(batch: DataFrame, previous: Boolean = false): Batch = {
-    val rows = batch.take(settings.maxBatchRows+1).toVector
-    require(rows.size <= settings.maxBatchRows, "Configure source micro-batch limit within the driver bound")
-    processPrepared(rows.map(prepare), previous)
+  /** Process at most maxBatchRows at a time. Preserve the single-job path for normal
+    * batches. A fixed foreachBatch offset range can be read again if it exceeds the cap.
+    */
+  private[reviewlens] def processChunks(batch: DataFrame): Iterator[Batch] = {
+    val limit = settings.maxBatchRows
+    val sample = batch.take(limit + 1).toVector
+    val chunks = if (sample.size <= limit) Iterator.single(sample)
+      else batch.toLocalIterator().asScala.grouped(limit).map(_.toVector)
+    chunks.map(rows => processPrepared(rows.map(prepare)))
   }
 
   /** Tokenizes usable reviews, groups similar lengths to reduce padding, and grounds
     * the generated output against the retained text. Encoding failure has row scope.
     * A generation or projection error marks that inference group as failed.
     */
-  private[nlp] def extract(inputs: Vector[Prepared], revised: Boolean, languageGate: Boolean): Vector[Evidence] = {
+  private[nlp] def extract(inputs: Vector[Prepared]): Vector[Evidence] = {
     val evidence = Array.fill(inputs.size)(Evidence("empty_text",false,EmptyProjection,""))
     val eligible = inputs.zipWithIndex.flatMap { case (input,index) =>
-      if (languageGate && !input.language.contains("eng")) {
-        evidence(index) = Evidence("language_not_accepted",false,EmptyProjection,""); None
-      } else if (input.text.trim.isEmpty) None
+      if (input.text.trim.isEmpty) None
       else try Some((input,index,model.encode(input.text))) catch {
         case NonFatal(error) =>
           System.err.println(s"T5 tokenization failure for ${input.review.review_id}: ${error.getClass.getSimpleName}")
@@ -171,7 +169,7 @@ final class FeedbackPipeline private (spark: SparkSession, val settings: Feedbac
         val results = model.generate(group.map(_._3))
         group.zip(results).foreach { case ((input,index,_),result) =>
           val projection = T5Projection.project(input.review.review_id,input.review.parent_asin,result.input.retained,
-            result.raw,revised)
+            result.raw)
           val status = if (projection.retained.nonEmpty) "feature_scored"
             else if (projection.native.nonEmpty || projection.malformed.nonEmpty) "insufficient_evidence"
             else "no_triplets"
@@ -195,7 +193,7 @@ final class FeedbackPipeline private (spark: SparkSession, val settings: Feedbac
     if (indices.isEmpty) Map.empty
     else try {
       val selected = indices.map(i => i -> inputs(i).text).toDF("ordinal","nlp_text")
-      amazon.transformAssumingEnglish(selected).select("ordinal","sentiment_label","sentiment_status")
+      amazon.transform(selected).select("ordinal","sentiment_label","sentiment_status")
         .collect().iterator.filter(_.getString(2)=="scored").map(row => row.getInt(0) -> row.getString(1)).toMap
     } catch { case NonFatal(error) =>
       System.err.println(s"Amazon inference failure for ${indices.size} inputs: ${error.getClass.getSimpleName}")
@@ -203,17 +201,17 @@ final class FeedbackPipeline private (spark: SparkSession, val settings: Feedbac
     }
   }
 
-  private[nlp] def processPrepared(inputs: Vector[Prepared], previous: Boolean = false): Batch = {
+  private[nlp] def processPrepared(inputs: Vector[Prepared]): Batch = {
     val t5Start = System.nanoTime()
-    val evidence = extract(inputs,revised = !previous,languageGate = previous)
+    val evidence = extract(inputs)
     val t5Seconds = (System.nanoTime()-t5Start)/1e9
-    val selected = fallbackIndices(evidence,previous)
+    val selected = fallbackIndices(evidence)
     val fallbackStart = System.nanoTime()
     val scored = score(inputs,selected)
     val fallbackSeconds = (System.nanoTime()-fallbackStart)/1e9
     val attempted = selected.toSet
     val enriched = inputs.indices.map(i => resolve(inputs(i),evidence(i),scored.get(i),attempted(i),settings.aliases)).toVector
-    Batch(enriched,evidence,selected.size,t5Seconds,fallbackSeconds,inputs.flatMap(_.arrival))
+    Batch(enriched,selected.size,t5Seconds,fallbackSeconds,inputs.flatMap(_.arrival))
   }
 
   override def close(): Unit = model.close()

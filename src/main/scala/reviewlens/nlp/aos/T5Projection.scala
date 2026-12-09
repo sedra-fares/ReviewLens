@@ -15,8 +15,7 @@ private[nlp] object T5Projection {
   /** Zero-based, half-open UTF-16 positions in the cleaned text. */
   final case class Span(start: Int, end: Int)
   final case class Triplet(aspect: String, opinion: String, sentiment: String,
-      target: Option[Span], evidence: Option[Span], reason: String, opinionId: Option[String],
-      embeddingInput: Option[String]) {
+      target: Option[Span], evidence: Option[Span], reason: String, opinionId: Option[String]) {
     def retained: Boolean = reason.isEmpty
   }
   final case class Projection(native: Vector[Triplet], malformed: Vector[String], targetless: Vector[String]) {
@@ -30,7 +29,6 @@ private[nlp] object T5Projection {
   private val expectation = """(?iu)\b(?:expected|assumed|thought)\s+(?:that\s+)?(?:the\s+|my\s+)?$""".r
   private val correction = """(?iu)^\s*[,;]?\s*(?:but|however|instead|yet)\b\s+\S""".r
   private val unspecified = Set("none","null","implicit","noaspectterm","product","it","this","works")
-  private val temporalContext = """(?i)^\s+(?:at night|during the day|after (?:a|one|two|three|\d+) (?:days?|weeks?|months?|years?))\b""".r
 
   /** Locates whole phrases case-insensitively, allowing whitespace variation. */
   def find(phrase: String, text: String): Vector[Span] = {
@@ -61,7 +59,7 @@ private[nlp] object T5Projection {
     * without a target can explain general fallback, without creating feature feedback.
     * Feature naming and aliases are applied later by FeedbackPipeline.
     */
-  def project(id: String, parentAsin: String, text: String, raw: String, revised: Boolean = false): Projection = {
+  def project(id: String, parentAsin: String, text: String, raw: String): Projection = {
     val native = Vector.newBuilder[Triplet]
     val malformed = Vector.newBuilder[String]
     val targetless = Vector.newBuilder[String]
@@ -73,13 +71,13 @@ private[nlp] object T5Projection {
             val label = normalized(polarity)
             def locations(phrase: String): Vector[Span] = {
               val exact = find(phrase,text)
-              if (revised) (exact ++ find(glyphs(phrase),glyphs(text))).distinct else exact
+              (exact ++ find(glyphs(phrase),glyphs(text))).distinct
             }
             val targets = locations(aspect)
             val opinions = locations(opinion)
             // With repeated phrases, accept a link only when one nearby pair fits the
             // allowed linking words. Two matches are enough to establish ambiguity.
-            val direct = if (revised && targets.size * opinions.size > 1) {
+            val direct = if (targets.size * opinions.size > 1) {
               (for (a <- targets; o <- opinions if a.end <= o.start &&
                 o.start-a.end <= 26 && directLink.pattern.matcher(text.substring(a.end,o.start)).matches()) yield (a,o))
                 .take(2)
@@ -99,7 +97,7 @@ private[nlp] object T5Projection {
               }
               else if (opinions.isEmpty) "ungrounded_opinion"
               else if (target.isEmpty || evidence.isEmpty) "ambiguous_offsets"
-              else if (revised && expectedRatherThanObserved(text,target.get,evidence.get)) "contrasted_expectation"
+              else if (expectedRatherThanObserved(text,target.get,evidence.get)) "contrasted_expectation"
               else if (fact.pattern.matcher(opinion).matches()) "factual_predicate"
               else if (target.exists(a => evidence.exists(o => a.start <= o.start && o.end <= a.end))) "opinion_inside_target"
               else if (groundedPair.exists(seen)) "duplicate"
@@ -112,13 +110,7 @@ private[nlp] object T5Projection {
               val canonical = Vector(id,parentAsin,a.start.toString,a.end.toString,o.start.toString,o.end.toString,p).mkString("\u001f")
               HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(UTF_8)))
             }
-            val embedding = opinionId.flatMap(_ => for (a <- target; o <- evidence) yield {
-              val tail = temporalContext.findPrefixOf(text.substring(o.end)).getOrElse("")
-              val link = Option.when(a.end <= o.start)(text.substring(a.end,o.start))
-                .filter(_.matches("(?i)\\s+(is|was)\\s+")).getOrElse(" ")
-              text.substring(a.start,a.end) + link + text.substring(o.start,o.end) + tail
-            })
-            native += Triplet(aspect,opinion,label,target,evidence,reason,opinionId,embedding)
+            native += Triplet(aspect,opinion,label,target,evidence,reason,opinionId)
           case Vector(phrase, polarity) if normalized(polarity) == "negative" =>
             malformed += field
             find(phrase,text) match {

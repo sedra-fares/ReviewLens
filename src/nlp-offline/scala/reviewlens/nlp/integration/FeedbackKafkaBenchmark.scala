@@ -52,14 +52,19 @@ object FeedbackKafkaBenchmark {
     val confirmation = args.lift(2).fold(600)(_.toInt)
     require(duration>0 && rates.nonEmpty && rates.forall(_>0) && confirmation>=0)
     Files.createDirectories(output)
-    val spark = OfflineSparkSession.open("ReviewLens Kafka NLP benchmark")
+    val spark = SparkSession.builder.appName("ReviewLens Kafka NLP benchmark").master("local[2]")
+      .config("spark.ui.enabled","false").config("spark.driver.host","127.0.0.1")
+      .config("spark.driver.bindAddress","127.0.0.1").config("spark.sql.shuffle.partitions",2)
+      .config("spark.sql.session.timeZone","UTC").getOrCreate()
+    spark.sparkContext.setLogLevel("ERROR")
     try {
       import spark.implicits._
       val frame = archived(spark)
       val original = ReviewSchema.schema.fields.toVector.map(f => col(f.name).cast(f.dataType).as(f.name))
       val source = frame.orderBy("review_id").select(original:_*).toJSON.collect().toVector
       require(source.size==300)
-      val broker = sys.env.getOrElse("REVIEWLENS_KAFKA_BOOTSTRAP","127.0.0.1:9092")
+      val broker = sys.env.get("REVIEWLENS_KAFKA_BOOTSTRAP").orElse(sys.env.get("KAFKA_BOOTSTRAP_SERVERS"))
+        .getOrElse("127.0.0.1:9092")
       val settings = FeedbackPipeline.fromEnvironment()
       val started = System.nanoTime()
       Using.resource(FeedbackPipeline.open(spark,settings)) { pipeline =>
@@ -109,35 +114,57 @@ object FeedbackKafkaBenchmark {
       .trigger(Trigger.ProcessingTime("1 second")).foreachBatch { (batch: DataFrame, id: Long) =>
         val start = System.nanoTime()
         val cpuStart = cpu.getProcessCpuTime
-        val result = pipeline.process(batch)
-        if (result.records.nonEmpty) {
-          KafkaStreamConsumer.writeLocalBatch(spark,sink,id,result.records)
+        var recordCount = 0
+        var t5Scored = 0
+        var t5Failures = 0
+        var fallbackCalled = 0
+        var fallbackScored = 0
+        var fallbackFailures = 0
+        var t5Seconds = 0.0
+        var fallbackSeconds = 0.0
+        val arrivals = Vector.newBuilder[Long]
+        val predictions = Vector.newBuilder[(String, Vector[(String, String)])]
+        val chunks = pipeline.processChunks(batch).map { chunk =>
+          recordCount += chunk.records.size
+          t5Seconds += chunk.t5Seconds
+          fallbackSeconds += chunk.fallbackSeconds
+          fallbackCalled += chunk.fallbackRows
+          arrivals ++= chunk.arrivals
+          chunk.records.foreach { row =>
+            if (row.t5_status != "empty_text" && row.t5_status != "inference_failure") t5Scored += 1
+            if (row.t5_status == "inference_failure") t5Failures += 1
+            if (row.fallback_status == "scored") fallbackScored += 1
+            if (row.fallback_status == "inference_failure") fallbackFailures += 1
+            predictions += row.review.review_id -> row.feedback.map(x => x.feedback_id -> x.sentiment).toVector.sorted
+          }
+          chunk.records
+        }.filter(_.nonEmpty).buffered
+        if (chunks.hasNext) {
+          KafkaStreamConsumer.writeLocalBatch(spark, sink, id, chunks)
+          val batchArrivals = arrivals.result()
           val finished = System.currentTimeMillis()
           val windowStart = measuredStart.get()
           val windowEnd = measuredEnd.get()
           // Take measurements only for batches whose arrivals and sink commit
           // fit inside the measured window. Warm-up and unfinished work stay out.
-          val during = result.arrivals.nonEmpty && result.arrivals.forall(t => t >= windowStart && t < windowEnd)
+          val during = batchArrivals.nonEmpty && batchArrivals.forall(t => t >= windowStart && t < windowEnd)
           if (during && finished < windowEnd) {
             val elapsed = (finished-windowStart)/1000.0
-            val latencies = result.arrivals.map(t => math.max(0L,finished-t)).sorted
+            val latencies = batchArrivals.map(t => math.max(0L,finished-t)).sorted
             latencies.foreach(t => samples.add(Long.box(t)))
-            val changed = result.records.count { row =>
-              val current = row.feedback.map(x => x.feedback_id -> x.sentiment).toVector.sorted
-              signatures.put(row.review.review_id,current).exists(_ != current)
+            val changed = predictions.result().count { case (reviewId, current) =>
+              signatures.put(reviewId, current).exists(_ != current)
             }
             val prior = Option(timings.toArray.lastOption.orNull).fold(0)(_.asInstanceOf[Timing].total_completed)
-            val completed = prior + result.records.size
+            val completed = prior + recordCount
             val offered = acknowledged.get()
-            timings.add(Timing(name,rate,id,elapsed,(System.nanoTime()-start)/1e6,result.t5Seconds,result.fallbackSeconds,
-              result.records.size,result.evidence.count(e=> !Set("empty_text","language_not_accepted","inference_failure")(e.status)),
-              result.fallbackRows,result.records.count(_.fallback_status=="scored"),completed,offered,
-              offered-completed,result.evidence.count(_.status=="inference_failure"),
-              result.records.count(_.fallback_status=="inference_failure"),changed,
+            timings.add(Timing(name,rate,id,elapsed,(System.nanoTime()-start)/1e6,t5Seconds,fallbackSeconds,
+              recordCount,t5Scored,fallbackCalled,fallbackScored,completed,offered,
+              offered-completed,t5Failures,fallbackFailures,changed,
               percentile(latencies,.50),percentile(latencies,.95),memory.getHeapMemoryUsage.getUsed,
               processRss(),(cpu.getProcessCpuTime-cpuStart)/1e9))
             if (id % 20 == 0) println(s"$name @ $rate/s: offered=$offered completed=$completed")
-          } else if (result.arrivals.forall(_ < windowStart)) warmCompleted.addAndGet(result.records.size)
+          } else if (batchArrivals.forall(_ < windowStart)) warmCompleted.addAndGet(recordCount)
         }
         ()
       }.start()

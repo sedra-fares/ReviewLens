@@ -20,26 +20,17 @@ final class ReviewSentiment private (
     val savedMaxLength: Int,
     val maxLength: Int,
     val caseSensitive: Boolean,
-    private val allowedLabels: Set[String],
     private val pipeline: PipelineModel
 ) {
-  /** Adds prediction and routing columns to cleaned reviews with language_code. */
-  def transform(reviews: DataFrame): DataFrame = scoreReviews(reviews, assumeEnglish = false)
-
-  /** Scores the live pipeline's selected rows under its English-input assumption. */
-  private[nlp] def transformAssumingEnglish(reviews: DataFrame): DataFrame =
-    scoreReviews(reviews, assumeEnglish = true)
-
-  private def scoreReviews(reviews: DataFrame, assumeEnglish: Boolean): DataFrame = {
-    val present = when(col("nlp_text").isNull || length(trim(col("nlp_text"))) === 0, "empty_text")
-    val route = (if (assumeEnglish) present else present
-      .when(col("language_code").isNull || col("language_code") === "uncertain", "uncertain_language")
-      .when(col("language_code") =!= "eng", "unsupported_language")).otherwise("eligible")
+  /** Scores nonblank nlp_text under the serving pipeline's English-input assumption. */
+  def transform(reviews: DataFrame): DataFrame = {
+    val route = when(col("nlp_text").isNull || length(trim(col("nlp_text"))) === 0, "empty_text")
+      .otherwise("eligible")
     // Keep the model's confidence when present and valid. Missing metadata remains null.
     val score = udf((label: String, metadata: Map[String, String]) =>
       Option(metadata).flatMap(_.get(label)).flatMap(_.toDoubleOption)
         .filter(value => value.isFinite && value >= 0 && value <= 1).map(Double.box).orNull)
-    val supportedLabels = allowedLabels
+    val supportedLabels = ReviewSentiment.BinaryLabels
     val canonical = udf((label: String) => Option(label)
       .map(_.toLowerCase(Locale.ROOT)).filter(supportedLabels).orNull)
 
@@ -73,27 +64,17 @@ object ReviewSentiment {
   private val BinaryLabels = Set("positive", "negative")
 
   /** Initializes the finalized English sentiment model once for reuse across DataFrames. */
-  def load(exampleSchema: DataFrame, localModel: Option[String] = None): ReviewSentiment =
-    initialize(exampleSchema, Amazon, localModel, BinaryLabels, caseSensitive = Some(false))
-
-  // Reproduce the previous evaluation settings without changing the production entry point.
-  private[nlp] def loadForEvaluation(exampleSchema: DataFrame, modelName: String,
-      localModel: Option[String], allowedLabels: Set[String]): ReviewSentiment =
-    initialize(exampleSchema, modelName, localModel, allowedLabels, caseSensitive = None)
-
-  private def initialize(exampleSchema: DataFrame, modelName: String, localModel: Option[String],
-      allowedLabels: Set[String], caseSensitive: Option[Boolean]): ReviewSentiment = {
-    val model = localModel.fold(DistilBertForSequenceClassification.pretrained(modelName, "en"))(
-      DistilBertForSequenceClassification.load)
+  def load(exampleSchema: DataFrame, localModel: String): ReviewSentiment = {
+    val model = DistilBertForSequenceClassification.load(localModel)
     val savedMaxLength = model.getMaxSentenceLength
     val labels = model.getClasses.toVector.sorted
-    require(labels.size == allowedLabels.size &&
-      labels.map(_.toLowerCase(Locale.ROOT)).toSet == allowedLabels,
-      s"Unexpected label vocabulary for $modelName: $labels")
+    require(labels.size == BinaryLabels.size &&
+      labels.map(_.toLowerCase(Locale.ROOT)).toSet == BinaryLabels,
+      s"Unexpected label vocabulary for $Amazon: $labels")
 
     // Match the uncased Amazon checkpoint. Spark NLP's token count is recorded
     // separately because it does not measure the classifier's internal wordpieces.
-    caseSensitive.foreach(model.setCaseSensitive)
+    model.setCaseSensitive(false)
     val maxLength = 512
     model.setInputCols("_sent_doc", "_sent_tokens").setOutputCol("_sent_categories")
       .setBatchSize(4).setMaxSentenceLength(maxLength).setCoalesceSentences(false)
@@ -102,7 +83,7 @@ object ReviewSentiment {
     // Assemble the stages on an empty example schema so initialization needs no reviews.
     val schema = exampleSchema.limit(0).withColumn("_sent_input", lit(null).cast("string"))
     val pipeline = new Pipeline().setStages(Array(document, tokenizer, model)).fit(schema)
-    new ReviewSentiment(modelName, labels, model.getEngine, savedMaxLength, maxLength,
-      model.getCaseSensitive, allowedLabels, pipeline)
+    new ReviewSentiment(Amazon, labels, model.getEngine, savedMaxLength, maxLength,
+      model.getCaseSensitive, pipeline)
   }
 }
