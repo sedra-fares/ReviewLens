@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewLens unified classified feedback record",
+  "type": "object",
+  "required": ["feedback_id", "review_id", "parent_asin", "asin", "user_id", "event_timestamp", "feedback_type", "feature_raw", "feature_normalized", "opinion", "sentiment", "sentiment_model", "source_text", "nlp_text", "feature_start", "feature_end", "opinion_start", "opinion_end", "extraction_status", "fallback_reason", "model_version"],
+  "properties": {
+    "feedback_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "review_id": {"type": "string"},
+    "parent_asin": {"type": "string"},
+    "asin": {"type": "string"},
+    "user_id": {"type": "string"},
+    "event_timestamp": {"type": "string", "format": "date-time"},
+    "feedback_type": {"enum": ["feature", "general"]},
+    "feature_raw": {"type": ["string", "null"]},
+    "feature_normalized": {"type": ["string", "null"]},
+    "opinion": {"type": ["string", "null"]},
+    "sentiment": {"enum": ["positive", "negative"]},
+    "sentiment_model": {"type": "string"},
+    "source_text": {"type": "string"},
+    "nlp_text": {"type": "string"},
+    "feature_start": {"type": ["integer", "null"], "minimum": 0},
+    "feature_end": {"type": ["integer", "null"], "minimum": 0},
+    "opinion_start": {"type": ["integer", "null"], "minimum": 0},
+    "opinion_end": {"type": ["integer", "null"], "minimum": 0},
+    "extraction_status": {"const": "classified"},
+    "fallback_reason": {"type": ["string", "null"]},
+    "model_version": {"type": "string"}
+  },
+  "if": {"properties": {"feedback_type": {"const": "general"}}},
+  "then": {"properties": {
+    "feature_raw": {"type": "null"}, "feature_normalized": {"type": "null"}, "opinion": {"type": "null"},
+    "feature_start": {"type": "null"}, "feature_end": {"type": "null"}, "opinion_start": {"type": "null"}, "opinion_end": {"type": "null"},
+    "fallback_reason": {"enum": ["t5_inference_failure", "targetless_complaint", "no_retained_feature_opinion"]}
+  }},
+  "else": {"properties": {
+    "feature_raw": {"type": "string", "minLength": 1}, "feature_normalized": {"type": "string", "minLength": 1},
+    "opinion": {"type": "string", "minLength": 1}, "feature_start": {"type": "integer"},
+    "feature_end": {"type": "integer"}, "opinion_start": {"type": "integer"}, "opinion_end": {"type": "integer"},
+    "fallback_reason": {"type": "null"}
+  }},
+  "additionalProperties": false
+}
