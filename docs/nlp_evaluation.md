@@ -37,7 +37,7 @@ The scorer uses Python's standard library and saved decisions. It validates cove
 
 The private PR #6 archive contains the source snapshot at `ee6cf37`, exact dependency versions, checksums, and restoration instructions. It preserves the original model-reference generator, workbook preparation, inference, semantic adjudication, and historical runs. Use the archived source when deliberately regenerating that evidence. The active scorer works directly from the frozen `audited-900` bundle. Its scorecard belongs to the 900-review checkpoint. Keep the completed 1,000-review annotation workbook separate.
 
-The default private evidence path is `artifacts/nlp_evaluation/checkpoint_rl900/`. Keep raw reviews, annotations, predictions, judgments, and generated reports outside Git. The retained benchmark runs explicitly under `NlpOffline`.
+The default private evidence path is `artifacts/nlp_evaluation/checkpoint_rl900/`. Keep raw reviews, annotations, predictions, judgments, and generated reports outside Git. The retained benchmark remains a test-only performance entry point.
 
 ## Streaming performance
 
@@ -63,7 +63,7 @@ Restore the 300-review cohort at `artifacts/nlp_evaluation/final_absa_comparison
 
 ```sh
 sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
-  'NlpOffline / runMain reviewlens.nlp.integration.FeedbackKafkaBenchmark 300 3,5,7,10 600'
+  'Test / runMain reviewlens.nlp.FeedbackKafkaBenchmark 300 3,5,7,10 600'
 ```
 
 The arguments are measured seconds per rate, comma-separated offered rates, and confirmation seconds. The runner writes the summary and per-trial timings under `artifacts/nlp_evaluation/final_nlp_integration/`. Use a scratch checkout so fresh measurements stay separate from saved results. Preserve the hardware, Java/Spark runtime, model revisions, threads and input order when comparing runs.

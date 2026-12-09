@@ -1,4 +1,4 @@
-package reviewlens.nlp.integration
+package reviewlens.nlp
 
 import java.lang.management.ManagementFactory
 import java.nio.charset.StandardCharsets.UTF_8
