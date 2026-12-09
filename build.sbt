@@ -33,3 +33,15 @@ Test / run / javaOptions ++= Seq(
   "--add-opens=java.base/java.util=ALL-UNNAMED",
   s"-Dlog4j2.configurationFile=${((Test / resourceDirectory).value / "log4j2.xml").toURI}"
 )
+
+// Offline evaluation and benchmark runners have their own classpath and entry points.
+lazy val NlpOffline = config("nlp-offline").extend(Test)
+configs(NlpOffline)
+inConfig(NlpOffline)(Defaults.configSettings)
+// Spark is Provided in deployment and present on the local test dependency classpath.
+NlpOffline / dependencyClasspath := (Test / dependencyClasspath).value
+// runMain uses the jar-form classpath, so it also needs the provided Spark modules
+// that Test supplies. This leaves the production package and its classpath unchanged.
+NlpOffline / dependencyClasspathAsJars := (Test / dependencyClasspathAsJars).value
+NlpOffline / run / fork := (Test / run / fork).value
+NlpOffline / run / javaOptions := (Test / run / javaOptions).value

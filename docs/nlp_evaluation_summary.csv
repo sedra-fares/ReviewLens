@@ -1,0 +1,5 @@
+metric,numerator,denominator,percentage
+t5_feature_extraction_correctness,585,682,85.78
+t5_opinion_extraction_correctness,641,672,95.39
+t5_conditional_feature_sentiment_accuracy,518,536,96.64
+distilbert_general_sentiment_agreement,288,298,96.64
