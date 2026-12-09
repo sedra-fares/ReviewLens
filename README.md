@@ -203,6 +203,11 @@ The core Kafka–Spark–MongoDB pipeline has been successfully tested. Full-dat
 - [Spark Structured Streaming](tasks/spark_streaming.md)
 - [MongoDB Setup](tasks/mongodb_setup.md)
 
+## Local NLP development
+
+- [NLP implementation, setup and tests](tasks/nlp_implementation.md)
+- [Audited evaluation and Kafka benchmark](docs/nlp_evaluation.md)
+
 ## Team
 
 | Member | Responsibilities |
