@@ -1,155 +1,53 @@
-# ReviewLens — System Architecture
+# ReviewLens system architecture
 
-## 1. Project Overview
+## 1. Project overview
 
-ReviewLens is an AI-powered customer feedback intelligence platform that processes customer reviews using big data technologies, natural language processing, semantic similarity search, and probabilistic data structures.
+ReviewLens processes Amazon Electronics feedback with Kafka, Scala, Spark Structured Streaming, and probabilistic data structures. The system combines streaming review processing with historical product analytics, periodic LLM reports, and product-owner review of emerging issues.
 
-The system combines batch processing and simulated real-time streaming to identify customer sentiment, monitor known complaints, and discover potential new product issues.
+## 2. Data source and ingestion
 
-## 2. Data Source
+The source is Amazon Reviews 2023 Electronics. The current prepared sample contains about 50,000 reviews. The Python Kafka producer replays prepared reviews as JSON at a configurable arrival rate. Kafka topics remain `reviews` and `reviews_test`. The event-time field is `review_datetime`, and Spark runs in UTC.
 
-- Dataset: Amazon Reviews 2023 — Electronics.
-- Initial dataset size: 20,000–50,000 reviews.
-- Streaming simulation: Replay historical reviews at a configurable arrival rate.
-- Kafka message format: JSON.
+## 3. Scala streaming and NLP
 
-## 3. System Components
+Spark validates Kafka reviews, preserves their original fields and enriches each accepted review with grounded T5 feature opinions or conditional Amazon DistilBERT general sentiment. The current sink writes checkpointed local JSON batches. See the [NLP architecture](nlp_architecture.md) for model pins, routing, evidence offsets, identifiers and retry behavior.
 
-### 3.1 Data Preparation and Ingestion
+## 4. Storage and analytics
 
-- Load, explore, clean, and normalize the dataset.
-- Define a consistent review schema.
-- Replay prepared reviews using a Python Kafka producer.
-- Publish review events to Kafka.
+MongoDB is the planned storage boundary. Preserve an original-review collection keyed by review ID and upsert feedback by deterministic feedback ID. Keep feature records and conditional general feedback separately attributable through the feedback type and model revision. General feedback represents the fallback slice and cannot stand in for a whole-cohort sentiment distribution.
 
-### 3.2 Spark Structured Streaming
+Use Spark SQL and event-time windows for review counts, rating distributions, feature sentiment, and recurring complaints. Apply watermarks for late arrivals when stateful analytics are added. For complaint-frequency analytics, deduplicate the review and issue key as appropriate so several phrases from one reviewer do not inflate customer counts.
 
-Implemented:
-- Consume review events from Kafka using Scala.
-- Support configurable Kafka topic selection.
-- Parse incoming JSON using the agreed review schema.
-- Convert review_datetime into Spark TimestampType.
-- Validate incoming reviews before downstream processing.
-- Filter invalid review records.
+Count-Min Sketch will estimate complaint frequencies. HyperLogLog will estimate distinct customers reporting each issue. Compare approximate results with exact aggregations on equivalent inputs, tracking error, memory and wall time.
 
-Planned:
-- Integrate AI enrichment with the streaming pipeline.
-- Perform event-time windowed aggregations.
-- Apply watermarks to handle late-arriving events.
-- Calculate streaming analytics and write results to MongoDB.
+## 5. Periodic reports and emerging issues
 
-### 3.3 AI and Issue Detection
+Run a scheduled LLM reporting job over product and feature aggregates with evidence review IDs and representative text. Store immutable report versions with time window, generation timestamp and model/prompt version. Compare new periods against historical versions and propose emerging issues with supporting reviews. Product owners inspect evidence and approve, reject or revise proposed issues in the dashboard. Approved entries become part of the issue catalog.
 
-- Use a pretrained sentiment analysis model to classify reviews as positive, negative, or neutral.
-- Generate review embeddings using Sentence Transformers.
-- Use Qdrant to match complaint reviews against known issue categories.
-- Group similar unclassified complaints to identify potential new issues.
-- Use an LLM to suggest names for potential new issues.
-- Store potential issues for human review.
+The dashboard also presents product and review statistics, sentiment trends, approximate-versus-exact counts, report versions and pending decisions. MongoDB writes, stateful analytics, LLM reporting and dashboard work are planned stages.
 
-### 3.4 Probabilistic Data Structures
-
-- Count-Min Sketch (CMS): Estimate complaint frequencies by issue.
-- HyperLogLog (HLL): Estimate the number of distinct customers reporting each issue.
-- Compare approximate results against exact calculations using equivalent input data.
-- Evaluate estimation error, memory usage, and execution time.
-
-### 3.5 Storage
-
-MongoDB stores:
-
-- Processed and enriched reviews.
-- Known issue categories.
-- Potential new issue candidates.
-- Streaming analytics.
-- Batch analytics.
-- Probabilistic structure evaluation results.
-
-Qdrant stores embeddings required for semantic similarity search.
-
-### 3.6 Batch Processing
-
-Use Spark SQL and DataFrames to analyze historical and stored review data.
-
-Expected analytics include:
-
-- Review counts and average ratings per product.
-- Sentiment distributions.
-- Complaint frequencies.
-- Distinct customers reporting issues.
-- Exact calculations for CMS and HLL evaluation.
-
-### 3.7 Dashboard
-
-Use Streamlit to visualize:
-
-- Product and review statistics.
-- Sentiment distributions and trends.
-- Known complaint frequencies.
-- Potential new issues.
-- CMS and HLL evaluation results.
-
-The dashboard also supports approving or rejecting potential new issues.
-
-Approved issues are added to the known issue catalog and indexed in Qdrant. Rejected issues are not added to the catalog.
-
-## 4. Team Responsibilities
+## 6. Team responsibilities
 
 ### Lana — Data Engineering
 
-- Dataset exploration and preparation.
-- Data cleaning and schema definition.
-- Python Kafka producer.
-- Kafka integration.
-- Spark Structured Streaming.
-- Event-time windows and watermarks.
+- Dataset exploration, preparation and schema definition.
+- Python Kafka producer and integration.
+- Spark Structured Streaming, event-time windows and watermarks.
 
-### Sidra — AI and Issue Detection
+### Sidra — NLP and Issue Detection
 
-- Sentiment analysis.
-- Sentence Transformer embeddings.
-- Qdrant integration.
-- Known issue matching.
-- Similarity-based grouping of unclassified complaints.
-- LLM-based issue naming.
+- T5 feature opinions, conditional Amazon sentiment and feature normalization.
+- Model and output validation.
+- LLM-based report evidence and emerging issue identification.
 
 ### Aya — Storage, Analytics and Dashboard
 
-- MongoDB integration.
-- Spark SQL and batch analytics.
-- Count-Min Sketch and HyperLogLog.
-- Approximate versus exact evaluation.
-- Streamlit dashboard.
-- Issue approval and rejection workflow.
+- MongoDB integration and Spark SQL analytics.
+- Count-Min Sketch, HyperLogLog and comparison against exact calculations.
+- Report version history, Streamlit dashboard and issue approval or rejection.
 
-All team members collaborate on integration, testing, documentation, and understanding the complete system.
+All team members collaborate on integration, testing and documentation.
 
-## 5. Design Principles
+## 7. Runtime and scope
 
-- Maintain a modular Python and Scala codebase.
-- Use Scala for Spark-based data processing.
-- Use Python for the Kafka Producer and AI components.
-- Use shared data schemas and component interfaces.
-- Keep configuration separate from implementation.
-- Do not commit credentials or large datasets.
-- Avoid unnecessary duplicate processing.
-- Prioritize a working end-to-end pipeline before advanced features.
-- Make the system reproducible through documented setup instructions.
-
-### 6.Finalized Decisions
-
-- Scala version: 2.13.18.
-- Spark version: 4.2.0.
-- Java version: 21.
-- sbt version: 1.11.7.
-- Kafka version: 3.9.1.
-- Main Kafka topic: reviews.
-- Testing Kafka topic: reviews_test.
-- Default replay rate: 10 reviews per second.
-- Event-time field: review_datetime.
-- Spark session timezone: UTC.
-- Invalid streaming records are filtered before downstream processing.
-
-## 7. Architecture Status
-
-This document defines the initial planned architecture. It will be updated as implementation decisions are finalized and tested.
+Scala 2.13.18, Java 21, Spark 4.2.0, sbt 1.11.7 and Kafka 3.9.1 remain the project runtime. The demonstrated producer rate is 3 reviews per second on the measured Apple Silicon Kafka-to-JSON setup. Re-measure after adding MongoDB or changing the deployment hardware. Code and artifacts for BGE embeddings, Qdrant, vector similarity and clustering remain available as experiments outside the proposed production architecture.
