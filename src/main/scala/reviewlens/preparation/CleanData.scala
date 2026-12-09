@@ -17,10 +17,10 @@ object CleanData {
 
     spark.sparkContext.setLogLevel("ERROR")
 
-    val rawPath = "data/raw/electronics_sample.jsonl"
+    val rawPath = "data/raw/electronics_targeted.jsonl"
 
     // Separate output while comparing Scala with Python
-    val outputPath = "data/processed/scala_cleaned_output"
+    val outputPath = "data/processed/scala_targeted_cleaned_output"
 
     try {
 
@@ -194,7 +194,7 @@ object CleanData {
           )
 
         val finalPath =
-          Paths.get("data/processed/electronics_cleaned.jsonl")
+          Paths.get("data/processed/electronics_targeted_cleaned.jsonl")
 
         Files.copy(
           partFile,

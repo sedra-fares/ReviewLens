@@ -3,7 +3,7 @@ package reviewlens.preparation
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-
+import org.apache.spark.sql.functions._
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import scala.collection.mutable.ArrayBuffer
@@ -21,7 +21,8 @@ object ValidateData {
 
     spark.sparkContext.setLogLevel("ERROR")
 
-    val inputPath = "data/processed/scala_cleaned_output"
+    val inputPath =
+      "data/processed/reviews_selected.jsonl"
 
     try {
       println("Validating Scala cleaned dataset...\n")
@@ -259,6 +260,81 @@ object ValidateData {
           "Cleaned dataset validation failed"
         )
       }
+
+      // 13. Validate candidate product coverage
+      val reviews = spark.read.json(inputPath)
+
+      val candidates = spark.read.json(
+        "data/processed/products.jsonl"
+      )
+
+      val unmatchedReviews = reviews.join(
+        candidates.select("parent_asin"),
+        Seq("parent_asin"),
+        "left_anti"
+      ).count()
+
+      require(
+        unmatchedReviews == 0,
+        "Reviews outside candidate products detected"
+      )
+
+      val reviewCounts = reviews
+        .groupBy("parent_asin")
+        .agg(count(lit(1)).as("review_count"))
+
+      val productCoverage = candidates
+        .select("parent_asin", "brand", "product_type")
+        .join(reviewCounts, Seq("parent_asin"), "left")
+        .na.fill(0L, Seq("review_count"))
+
+      val brandCoverage = productCoverage
+        .groupBy("brand")
+        .agg(
+          sum("review_count").as("total_reviews"),
+          count_if(col("review_count") >= 300)
+            .as("products_300"),
+          count_if(col("review_count") >= 500)
+            .as("products_500"),
+          count_if(col("review_count") >= 650)
+            .as("products_650")
+        )
+
+      println("\n===== Brand Coverage =====")
+
+      brandCoverage
+        .orderBy("brand")
+        .show(20, truncate = false)
+
+      println(s"Unmatched reviews: $unmatchedReviews")
+
+      require(
+        brandCoverage.count() == 10 &&
+          brandCoverage.filter(
+            col("products_300") < 5
+          ).count() == 0,
+        "Insufficient product coverage"
+      )
+
+      // 14. Explore historical timestamp distribution
+      println("\n===== Historical Review Coverage =====")
+
+      reviews.agg(
+        min("review_datetime").as("earliest_review"),
+        max("review_datetime").as("latest_review")
+      ).show(truncate = false)
+
+      reviews
+        .withColumn(
+          "year",
+          year(timestamp_millis(col("timestamp")))
+        )
+        .groupBy("year")
+        .agg(count(lit(1)).as("review_count"))
+        .orderBy("year")
+        .show(50, truncate = false)
+
+      println("\nSUCCESS: Product coverage checks passed.")
 
       results.unpersist()
 
