@@ -167,4 +167,4 @@ For score reproduction, obtain the verified private checkpoint described in [NLP
 
 ## Team integration boundary
 
-Keep Lana's shared review schema, identifiers, `parent_asin`, and event time. Count review IDs for customer-level analytics and feedback IDs for feature opinions. Keep Aya's flat MongoDB upserts and independent Spark checkpoint. A future enriched sink needs an agreed schema, upsert keys, retry policy, and its own throughput measurement. The [audited evaluation](../docs/nlp_evaluation.md) covers the local NLP path.
+Keep Lana's shared review schema, identifiers, `parent_asin`, and event time. Count distinct review IDs for reviews, distinct user IDs for customers, and distinct feedback IDs for feature opinions. Keep Aya's flat MongoDB upserts and independent Spark checkpoint. A future enriched sink needs an agreed schema, upsert keys, retry policy, and its own throughput measurement. The [audited evaluation](../docs/nlp_evaluation.md) covers the local NLP path.

@@ -41,8 +41,8 @@ project/project/
 .bsp/
 .metals/
 # Local review samples and evaluation output
+/artifacts/nlp/
 /artifacts/nlp_evaluation/
-/artifacts/nlp/evaluation/
 /artifacts/live_nlp/
 
 # Previously generated local metadata reports
