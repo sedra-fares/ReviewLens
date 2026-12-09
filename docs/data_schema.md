@@ -1,123 +1,372 @@
-# ReviewLens — Review Data Schema
+# ReviewLens — Data Schema
 
-**Version:** 1.0  
-**Status:** Defined  
-**Source:** Amazon Reviews 2023 — Electronics  
+**Version:** 2.0  
+**Status:** Implemented and Validated  
+**Source:** Amazon Reviews 2023 — Electronics Reviews and Product Metadata  
 **Format:** JSON Lines (JSONL)
 
 ## 1. Overview
 
-This document defines the standard review record used across the ReviewLens pipeline, including data preparation, Kafka, Spark, NLP processing and analytics.
+This document defines the data schemas used throughout the ReviewLens pipeline, including data preparation, Kafka ingestion, Spark Structured Streaming, metadata enrichment, MongoDB storage, NLP processing and analytics.
 
-Each JSONL line contains one review represented as a JSON object with 11 fields.
+The pipeline uses three main data structures:
 
-## 2. Review Schema
+- **Product Catalog:** 16 fields containing product information and metadata.
+- **Review Record:** 11 fields containing cleaned customer review information.
+- **Enriched Review Record:** 13 fields containing review information combined with product brand and product type.
+
+The final prepared dataset contains 24,336 reviews associated with 50 products across 10 brands.
+
+## 2. Product Catalog Schema
+
+**File:** `data/processed/products.jsonl`
+
+Each JSONL line represents one selected product.
+
+| Field | JSON Type | Spark Type | Description |
+|---|---|---|---|
+| `parent_asin` | String | StringType | Unique parent product identifier |
+| `brand` | String | StringType | Normalized product brand extracted from metadata |
+| `product_title` | String | StringType | Product title from Amazon metadata |
+| `product_type` | String | StringType | Normalized product type used for analytics |
+| `product_type_original` | String | StringType | Original leaf category from Amazon metadata |
+| `main_category` | String | StringType | Main Amazon product category |
+| `categories` | Array | ArrayType(StringType) | Original product category hierarchy |
+| `advertised_features` | Array | ArrayType(StringType) | Product features advertised in the metadata |
+| `description` | Array | ArrayType(StringType) | Product description |
+| `specifications` | String | StringType | Product specifications represented as a JSON-encoded string |
+| `amazon_average_rating` | Number | DoubleType | Original Amazon average product rating |
+| `amazon_rating_number` | Integer | LongType | Original Amazon product rating count |
+| `price` | String | StringType | Product price recorded in the source metadata |
+| `images` | Object | StructType | Product image URLs and image variants |
+| `available_review_count` | Integer | LongType | Number of cleaned targeted reviews available before final sampling |
+| `selected_review_count` | Integer | LongType | Number of reviews selected for the final dataset |
+
+### 2.1 Product Images
+
+The `images` field contains a nested structure:
+
+| Nested Field | Spark Type | Description |
+|---|---|---|
+| `hi_res` | ArrayType(StringType) | High-resolution image URLs |
+| `large` | ArrayType(StringType) | Large image URLs |
+| `thumb` | ArrayType(StringType) | Thumbnail image URLs |
+| `variant` | ArrayType(StringType) | Image variant labels |
+
+### 2.2 Product Metadata Rules
+
+- `parent_asin` uniquely identifies each product.
+- `brand` is extracted from the explicit brand attribute in the original product specifications and normalized to lowercase.
+- `product_type` represents a standardized product category selected for the project.
+- `product_type_original` preserves the original leaf category.
+- `amazon_average_rating` preserves the original Amazon rating rather than calculating an average from the selected reviews.
+- `amazon_rating_number` represents the original number of product ratings, not necessarily the number of written reviews.
+- `selected_review_count` ranges from 300 to 500 reviews per product.
+- `available_review_count` must be greater than or equal to `selected_review_count`.
+- Optional descriptive metadata may contain null values or empty arrays.
+
+The original Amazon ratings, prices and product information represent historical dataset snapshots rather than live Amazon values.
+
+Advertised product features are kept separate from customer-mentioned features extracted during NLP processing.
+
+## 3. Review Schema
+
+**File:** `data/processed/reviews_selected.jsonl`
+
+Each JSONL line contains one cleaned customer review represented as a JSON object with 11 fields.
 
 | Field | JSON Type | Spark Type | Nullable | Description |
 |---|---|---|---|---|
 | `review_id` | String | StringType | No | Deterministic SHA-256 review identifier |
-| `asin` | String | StringType | No | Product identifier |
-| `parent_asin` | String | StringType | No | Parent product identifier |
+| `asin` | String | StringType | No | Reviewed product or product variant identifier |
+| `parent_asin` | String | StringType | No | Parent product identifier used for metadata enrichment |
 | `user_id` | String | StringType | No | Customer identifier |
-| `rating` | Integer | IntegerType | No | Rating from 1 to 5 |
+| `rating` | Integer | IntegerType | No | Individual customer rating from 1 to 5 |
 | `title` | String | StringType | No | Review title; may be empty |
-| `text` | String | StringType | No | Review text |
-| `timestamp` | Integer | LongType | No | Unix timestamp in milliseconds |
+| `text` | String | StringType | No | Customer review text |
+| `timestamp` | Integer | LongType | No | Original Unix timestamp in milliseconds |
 | `review_datetime` | String | TimestampType* | No | ISO 8601 UTC review datetime |
 | `helpful_vote` | Integer | LongType | Yes | Number of helpful votes |
 | `verified_purchase` | Boolean | BooleanType | No | Verified purchase flag |
 
-*`review_datetime` is stored as a JSON string and must be parsed into `TimestampType` during Spark ingestion.*
+*`review_datetime` is stored as a JSON string and parsed into `TimestampType` during Spark ingestion.*
 
-All 11 fields must be present. Only `helpful_vote` may contain `null`.
+All 11 fields must be present in the prepared review dataset. Only `helpful_vote` may contain null.
 
-## 3. Validation Rules
+The original review images are excluded because they are not required for text-based review analysis.
+
+## 4. Enriched Review Schema
+
+The enriched review schema is generated by Spark Structured Streaming after parsing and validating incoming Kafka messages.
+
+The streaming application loads the product catalog as a static Spark DataFrame and performs a broadcast stream–static join using `parent_asin`.
+
+The enriched record contains all 11 original review fields and two additional metadata fields.
+
+| Field | Spark Type | Nullable | Description |
+|---|---|---|---|
+| `parent_asin` | StringType | No | Parent product identifier |
+| `review_id` | StringType | No | Unique review identifier |
+| `asin` | StringType | No | Reviewed product or variant identifier |
+| `user_id` | StringType | No | Customer identifier |
+| `rating` | IntegerType | No | Individual customer rating |
+| `title` | StringType | No | Review title |
+| `text` | StringType | No | Customer review text |
+| `timestamp` | LongType | No | Original Unix timestamp in milliseconds |
+| `review_datetime` | TimestampType | No | Original review event time in UTC |
+| `helpful_vote` | LongType | Yes | Number of helpful votes |
+| `verified_purchase` | BooleanType | No | Verified purchase flag |
+| `brand` | StringType | No | Product brand obtained from the product catalog |
+| `product_type` | StringType | No | Normalized product type obtained from the product catalog |
+
+The nullable column represents the logical data contract. Spark may internally mark columns as nullable after JSON parsing and left joins.
+
+The streaming application explicitly validates that both enrichment fields are present before writing the micro-batch to MongoDB.
+
+## 5. Data Relationships
+
+The relationship between products and reviews is defined using `parent_asin`.
+
+```text
+Product Catalog
+    parent_asin (unique product identifier)
+          |
+          | One-to-Many
+          |
+Review Records
+    parent_asin (product reference)
+    review_id   (unique review identifier)
+```
+
+Each product is associated with multiple customer reviews, while each selected review belongs to exactly one parent product.
+
+The `asin` field identifies the reviewed product or variant, whereas `parent_asin` provides the common identifier used to associate related reviews with their product metadata.
+
+The metadata enrichment operation follows this relationship:
+
+```text
+Review Record (11 fields)
+          +
+Product Metadata (brand, product_type)
+          |
+          v
+Enriched Review Record (13 fields)
+```
+
+The complete product metadata is maintained separately to avoid duplicating large product descriptions, specifications and image structures in every review.
+
+## 6. Validation Rules
+
+### 6.1 Review Validation
 
 - **Identifiers:** `asin`, `parent_asin` and `user_id` must be nonempty strings.
 - **Review ID:** Must be a unique, 64-character lowercase hexadecimal SHA-256 hash.
 - **Rating:** Must be an integer between 1 and 5.
 - **Title:** May be empty but must be a string.
 - **Text:** Must be a nonempty string after trimming.
-- **Whitespace:** Leading/trailing whitespace is removed, and repeated whitespace is collapsed.
+- **Whitespace:** Leading and trailing whitespace is removed, and repeated whitespace is collapsed.
 - **Timestamp:** Must be a valid, nonnegative Unix timestamp in milliseconds.
 - **Datetime:** Must represent the same timestamp in UTC, formatted as `YYYY-MM-DDTHH:MM:SS.sssZ`.
-- **Helpful votes:** Must be a nonnegative integer or `null`.
-- **Verified purchase:** Must be a Boolean (`true` or `false`).
+- **Helpful votes:** Must be a nonnegative integer or null.
+- **Verified purchase:** Must be a Boolean.
+- **Chronological order:** Final review records are sorted by `timestamp`, followed by `review_id`.
 
-## 4. Review ID Generation
+### 6.2 Product Catalog Validation
 
-Each review receives a deterministic SHA-256 identifier based on these original values:
+- The final catalog contains exactly 50 unique products.
+- The selected products belong to 10 brands.
+- Each brand contains exactly five selected products.
+- Every product has a valid parent identifier, brand and normalized product type.
+- Every selected product has at least 300 available cleaned reviews.
+- Each product contributes between 300 and 500 reviews to the final dataset.
+- Product metadata identifiers must not contain duplicates.
 
-`[user_id, asin, timestamp, text]`
+### 6.3 Referential Integrity
 
-The values are serialized as a JSON array using `json.dumps(..., ensure_ascii=False)`, encoded as UTF-8, and hashed with SHA-256.
+Every selected review must have a matching `parent_asin` in the final product catalog.
 
-The hash is generated **before text normalization**. Identical original input values produce the same identifier.
+The offline preparation pipeline verifies this relationship before exporting the final dataset.
 
-## 5. Example Processed Review
+During streaming, the product catalog is validated before the streaming query starts. A left join preserves unmatched reviews so they can be detected explicitly.
 
-The following record comes from the cleaned Electronics dataset:
+If any review does not have matching product metadata, the streaming application stops processing the affected micro-batch rather than silently storing incomplete records.
 
-```json
-{
-  "review_id": "36a365a62ebbb1569671038b28de4c5e0e9eaf55881a7e497b7bf36cb8a5145c",
-  "asin": "B07N69T6TM",
-  "parent_asin": "B07N69T6TM",
-  "user_id": "AFKZENTNBQ7A7V7UXW5JJI6UGRYQ",
-  "rating": 1,
-  "title": "Didn’t work at all lenses loose/broken.",
-  "text": "These didn’t work. Idk if they were damaged in shipping or what, but the lenses were loose or something. I could see half a lens with its edge in the frame and the rest was missing. It looked like it came loose or was broken.",
-  "timestamp": 1592678549731,
-  "review_datetime": "2020-06-20T18:42:29.731Z",
-  "helpful_vote": 0,
-  "verified_purchase": true
-}
+## 7. Review ID Generation
+
+Each review receives a deterministic SHA-256 identifier based on the following original values:
+
+```text
+[user_id, asin, timestamp, text]
 ```
 
-## 6. Pipeline Usage
+The Scala data preparation pipeline uses Jackson to serialize the original values into a JSON array representation.
 
-- **Kafka Producer:** Publishes the processed review records as JSON messages using this schema.
-- **Spark Structured Streaming:** Parses fields using the specified types and converts `review_datetime` into an event-time timestamp for windowing and watermarking.
-- **NLP Processing:** Uses `text` for analysis and `review_id` to associate results with their source review.
-- **Storage and Analytics:** Preserve the base fields; additional sentiment, topic or classification fields are downstream enrichments.
+The serialized representation is encoded as UTF-8 and hashed using SHA-256.
 
-The `images` field from the original dataset is intentionally excluded.
+The hash is generated before text normalization to preserve the identity of the original review.
 
-### Spark Streaming Implementation
+Identical original input values produce the same review identifier.
 
-The review schema is implemented in:
+The `review_id` is used for:
 
-- `src/main/scala/reviewlens/streaming/ReviewSchema.scala`
+- Duplicate detection during data preparation.
+- Identifying reviews throughout the streaming pipeline.
+- MongoDB upsert operations.
+- Associating future NLP feedback with its source review.
 
-Streaming validation is implemented in:
+## 8. Pipeline Usage
 
-- `src/main/scala/reviewlens/streaming/ReviewValidator.scala`
+### 8.1 Data Preparation
 
-Spark parses incoming JSON using from_json and converts
-review_datetime into TimestampType using UTC.
+Scala Spark performs product metadata exploration, targeted product selection, review cleaning, validation and final dataset preparation.
 
-Spark JSON parsing may produce nullable columns even when
-the agreed schema defines fields as non-nullable.
+The preparation stage generates:
 
-The streaming validator explicitly checks:
-- Non-null required fields.
-- Ratings between 1 and 5.
-- Nonempty review text.
+```text
+data/processed/products.jsonl
+data/processed/reviews_selected.jsonl
+```
 
-Invalid records are filtered before downstream processing.
+### 8.2 Kafka Producer
 
-The streaming validator currently implements basic validation.
-Full data contract enforcement remains part of the data
-preparation and validation process.
+The Python producer reads the final review dataset and publishes one review per Kafka message.
 
-## 7. Implementation and Validation
+Each message contains the original 11-field review schema.
 
-**Processed dataset:** `data/processed/electronics_cleaned.jsonl`
+The `parent_asin` is used as the Kafka message key.
 
-**Cleaning script:** `src/main/scala/reviewlens/preparation/CleanData.scala`
+The producer replays reviews at a configurable rate, with an initial default of three reviews per second.
 
-**Validation script:** `src/main/scala/reviewlens/preparation/ValidateData.scala`
+### 8.3 Spark Structured Streaming
 
-The latest local validation confirmed that all **49,991 processed reviews** satisfy the implemented schema checks, with no invalid records.
+Spark performs the following operations:
 
-This document defines Review Schema v1.0. Any future changes affecting field names, data types or validation rules should be reflected here.
+1. Consume review messages from Kafka.
+2. Parse incoming JSON using the predefined review schema.
+3. Validate incoming review records.
+4. Load and validate the static product catalog.
+5. Perform a broadcast stream–static join using `parent_asin`.
+6. Add `brand` and `product_type`.
+7. Validate metadata completeness.
+8. Write enriched reviews to MongoDB or display them in console testing mode.
+
+The original `review_datetime` is preserved as the event-time field for subsequent windowing and watermarking.
+
+### 8.4 MongoDB Storage
+
+**Database:** `reviewlens`
+
+**Default collection:** `reviews`
+
+The MongoDB review collection stores enriched review documents containing 13 application fields, plus MongoDB's automatically generated `_id`.
+
+Reviews are written using bulk upsert operations based on `review_id`.
+
+A unique index on `review_id` should be configured to enforce review uniqueness at the database level.
+
+The current JSON-based MongoDB serialization represents `review_datetime` as a string. Spark parses it as a timestamp during streaming processing.
+
+The complete product catalog is intended to be stored separately in a `products` collection using `parent_asin` as its unique identifier.
+
+### 8.5 NLP Processing and Analytics
+
+The enriched review schema provides the information required for downstream NLP processing and analytics.
+
+- `text` provides the customer review content.
+- `review_id` associates extracted feedback with its source review.
+- `parent_asin` associates feedback with a specific product.
+- `brand` and `product_type` support grouped analysis.
+- `review_datetime` supports historical and temporal analysis.
+
+NLP feedback and analytical results are downstream data structures and are maintained separately from the base review documents.
+
+The intended analytical hierarchy is:
+
+```text
+Brand
+  └── Product Type
+        └── Product
+              └── Customer-Mentioned Feature
+                    └── Customer Opinions and Sentiment
+```
+
+## 9. Implementation Files
+
+| File | Responsibility |
+|---|---|
+| `data_download/download_data.py` | Retrieve targeted customer reviews |
+| `src/main/scala/reviewlens/preparation/ExploreMetadata.scala` | Explore product metadata and candidate products |
+| `src/main/scala/reviewlens/preparation/PrepareMetadata.scala` | Select products and generate the final datasets |
+| `src/main/scala/reviewlens/preparation/CleanData.scala` | Clean and normalize customer reviews |
+| `src/main/scala/reviewlens/preparation/ValidateData.scala` | Validate review records and product coverage |
+| `producer/producer.py` | Replay prepared reviews into Kafka |
+| `src/main/scala/reviewlens/streaming/ReviewSchema.scala` | Define the incoming review schema |
+| `src/main/scala/reviewlens/streaming/ReviewValidator.scala` | Validate incoming streaming reviews |
+| `src/main/scala/reviewlens/streaming/KafkaStreamConsumer.scala` | Consume, enrich and store streaming reviews |
+
+The streaming validator performs basic validation of incoming records. Full data contract enforcement remains part of the offline preparation and validation process.
+
+## 10. Implementation and Validation Results
+
+### 10.1 Final Dataset Validation
+
+| Metric | Result |
+|---|---:|
+| Selected brands | 10 |
+| Selected products | 50 |
+| Products per brand | 5 |
+| Final selected reviews | 24,336 |
+| Unique review IDs | 24,336 |
+| Invalid reviews | 0 |
+| Duplicate review IDs | 0 |
+| Out-of-order review records | 0 |
+| Reviews without matching products | 0 |
+| Review schema fields | 11 |
+| Product catalog fields | 16 |
+| Minimum selected reviews per product | 300 |
+| Maximum selected reviews per product | 500 |
+
+The final dataset covers historical reviews from February 2007 to April 2023.
+
+### 10.2 Streaming Enrichment Validation
+
+| Metric | Result |
+|---|---:|
+| Loaded product metadata records | 50 |
+| Unique product identifiers | 50 |
+| Invalid product metadata records | 0 |
+| Consumed test reviews | 30 |
+| Successfully enriched reviews | 30 |
+| Unmatched reviews | 0 |
+| Enriched review schema fields | 13 |
+
+### 10.3 MongoDB Storage and Replay Validation
+
+The enriched review storage test was performed using an isolated MongoDB collection named `reviews_enrichment_test`.
+
+| Metric | Initial Execution | Replay Execution |
+|---|---:|---:|
+| Processed reviews | 30 | 30 |
+| Matched documents | 0 | 30 |
+| Modified documents | 0 | 30 |
+| Newly inserted documents | 30 | 0 |
+
+The final MongoDB validation confirmed:
+
+- Total stored reviews: 30.
+- Unique review IDs: 30.
+- Duplicate reviews: 0.
+- Missing metadata: 0.
+- Stored fields: all 13 expected review fields plus `_id`.
+
+The replay test confirmed that processing the same Kafka messages again did not create additional review documents.
+
+## 11. Current Scope and Limitations
+
+The product catalog, review schema and enriched review schema have been implemented and validated.
+
+The offline dataset validation covers all 24,336 selected reviews. The streaming enrichment, MongoDB storage and replay tests have been completed using a 30-review test dataset.
+
+Full-dataset streaming performance evaluation, event-time windowing, watermarking, product catalog storage and downstream NLP integration remain subsequent implementation tasks.
+
+Future changes affecting field names, data types, relationships or validation rules must be reflected in this document.
