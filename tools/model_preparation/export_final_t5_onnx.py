@@ -29,20 +29,17 @@ class Encoder(torch.nn.Module):
 class Decoder(torch.nn.Module):
     """Return greedy token IDs and the cache tensors consumed by the JVM runtime."""
 
-    def __init__(self, model, cached, full=False):
+    def __init__(self, model, cached):
         super().__init__()
         self.model = model
         self.cached = cached
-        self.full = full
 
     def forward(self, ids, mask, hidden, *flat):
         past = EncoderDecoderCache.from_legacy_cache(tuple(tuple(flat[i:i+4])
                  for i in range(0, len(flat), 4))) if self.cached else None
         out = self.model(decoder_input_ids=ids, encoder_outputs=BaseModelOutput(last_hidden_state=hidden),
-                         attention_mask=mask, past_key_values=past, use_cache=not self.full)
+                         attention_mask=mask, past_key_values=past, use_cache=True)
         token = out.logits[:, -1, :].argmax(dim=-1)
-        if self.full:
-            return token
         legacy = out.past_key_values.to_legacy_cache()
         return (token, *(t for layer in legacy for t in (layer[:2] if self.cached else layer)))
 
@@ -50,7 +47,6 @@ class Decoder(torch.nn.Module):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_asset_arguments(parser)
-    parser.add_argument("--uncached", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     output_dir = args.output_dir
@@ -77,26 +73,21 @@ def main():
         batch = {0: "batch"}
         src = {0: "batch", 1: "source"}
         common = {"ids": batch, "mask": src, "hidden": src, "token": batch}
-        if not args.uncached or not (output_dir / "encoder.onnx").is_file():
-            export("encoder", encoder, (enc_ids, mask), ["ids", "mask"], ["hidden"],
-                   {"ids": src, "mask": src, "hidden": src})
-        if args.uncached:
-            export("full", Decoder(model, False, True), (torch.tensor([[0, 8]]), mask, hidden),
-                   ["ids", "mask", "hidden"], ["token"], {**common, "ids": {0:"batch",1:"decoder"}})
-        else:
-            first = Decoder(model, False)
-            groups = ("k", "v", "cross_k", "cross_v")
-            present = [f"p_{i}_{kind}" for i in range(layers) for kind in groups]
-            init_axes = {name: {0:"batch",2:"source" if "cross" in name else "present"} for name in present}
-            export("initial", first, (ids, mask, hidden), ["ids","mask","hidden"], ["token", *present],
-                   {**common, **init_axes})
-            # Trace the cached graph with two past tokens; both past and present lengths remain dynamic.
-            cache = first(torch.tensor([[0,8]]), mask, hidden)[1:]
-            past = [f"c_{i}_{kind}" for i in range(layers) for kind in groups]
-            step_out = [name for name in present if "cross" not in name]
-            axes = {name:{0:"batch",2:"source" if "cross" in name else "past"} for name in past}
-            export("step", Decoder(model, True), (ids, mask, hidden, *cache), ["ids","mask","hidden",*past],
-                   ["token",*step_out], {**common, **axes, **{name:{0:"batch",2:"present"} for name in step_out}})
+        export("encoder", encoder, (enc_ids, mask), ["ids", "mask"], ["hidden"],
+               {"ids": src, "mask": src, "hidden": src})
+        first = Decoder(model, False)
+        groups = ("k", "v", "cross_k", "cross_v")
+        present = [f"p_{i}_{kind}" for i in range(layers) for kind in groups]
+        init_axes = {name: {0:"batch",2:"source" if "cross" in name else "present"} for name in present}
+        export("initial", first, (ids, mask, hidden), ["ids","mask","hidden"], ["token", *present],
+               {**common, **init_axes})
+        # Trace the cached graph with two past tokens; both past and present lengths remain dynamic.
+        cache = first(torch.tensor([[0,8]]), mask, hidden)[1:]
+        past = [f"c_{i}_{kind}" for i in range(layers) for kind in groups]
+        step_out = [name for name in present if "cross" not in name]
+        axes = {name:{0:"batch",2:"source" if "cross" in name else "past"} for name in past}
+        export("step", Decoder(model, True), (ids, mask, hidden, *cache), ["ids","mask","hidden",*past],
+               ["token",*step_out], {**common, **axes, **{name:{0:"batch",2:"present"} for name in step_out}})
     (output_dir / "metadata.json").write_text(json.dumps(dict(layers=layers, pad=0, start=0, eos=1, max_source=MAX_SOURCE_TOKENS,
         max_generated=MAX_GENERATED_TOKENS, revision=REVISION)) + "\n")
     write_prompt(output_dir)

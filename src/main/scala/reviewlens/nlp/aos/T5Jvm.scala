@@ -12,7 +12,6 @@ import scala.util.{Using, Try}
 private[nlp] object T5Jvm {
   val assets: Path = Paths.get("target/absa-study/final-t5-onnx")
   val source: Path = Paths.get("target/absa-study/opinion-aware/aspect-opinion-sentiment_AOS-triplet")
-  val output: Path = Paths.get("artifacts/nlp_evaluation/final_t5_validation")
   val mapper = new ObjectMapper
   val modelId = "tafseer-nayeem/aspect-opinion-sentiment_AOS-triplet"
   val revision = "e4fec879a129fd46de1c9822a7d8c25244781219"
@@ -28,7 +27,7 @@ private[nlp] object T5Jvm {
   * One instance owns the tokenizer and native sessions for the lifetime of its caller.
   * Load errors reach the caller. FeedbackPipeline records failures during review inference.
   */
-private[nlp] final class T5Jvm(threads: Int, quantized: Boolean = false, uncached: Boolean = false,
+private[nlp] final class T5Jvm(threads: Int,
     graphDirectory: Path = T5Jvm.assets, tokenizerFile: Path = T5Jvm.source.resolve("tokenizer.json")) extends AutoCloseable {
   import T5Jvm._
   private val settings = mapper.readTree(Files.readString(graphDirectory.resolve("metadata.json")))
@@ -56,12 +55,11 @@ private[nlp] final class T5Jvm(threads: Int, quantized: Boolean = false, uncache
       options.setIntraOpNumThreads(threads)
       options.setInterOpNumThreads(1)
       options.setMemoryPatternOptimization(false)
-      val file = if (quantized) s"${name}_int8.onnx" else s"$name.onnx"
-      own(environment.createSession(graphDirectory.resolve(file).toString, options))
+      own(environment.createSession(graphDirectory.resolve(s"$name.onnx").toString, options))
     }
     val tok = own(HuggingFaceTokenizer.newInstance(tokenizerFile,
       Map("truncation" -> "false", "padding" -> "false").asJava))
-    (tok, open("encoder"), open(if (uncached) "full" else "initial"), Option.unless(uncached)(open("step")))
+    (tok, open("encoder"), open("initial"), open("step"))
   } catch {
     case scala.util.control.NonFatal(error) => close(); throw error
   }
@@ -118,22 +116,6 @@ private[nlp] final class T5Jvm(threads: Int, quantized: Boolean = false, uncache
         Vector.fill(r.ids.size)(1L).padTo(width, 0L).toArray).toArray))
       val encoded = use(run(encoder, Map("ids" -> ids, "mask" -> mask)))
       val hidden = tensor(encoded, "hidden")
-      if (uncached) {
-        val generated = Vector.fill(inputs.size)(ArrayBuffer(start))
-        var position = 0
-        while (position < maxGenerated && generated.exists(_.last != eos)) {
-          val tokens = Using.resource(OnnxTensor.createTensor(environment,generated.map(_.toArray).toArray)) { packed =>
-            Using.resource(run(initial,Map("ids" -> packed, "mask" -> mask, "hidden" -> hidden)))(next)
-          }
-          generated.zip(tokens).foreach { case (row, token) => row += (if (row.last == eos) eos else token) }
-          position += 1
-        }
-        inputs.zip(generated).map { case (input, tokens) =>
-          val rest = tokens.drop(1).toVector
-          val trimmed = if (rest.contains(eos)) rest.take(rest.indexOf(eos)+1) else rest
-          Result(input,trimmed,tokenizer.decode(trimmed.toArray,true))
-        }
-      } else {
       // The first decoder step consumes a start token. Cross-attention cache remains
       // fixed for this encoder output. Self-attention cache grows as new tokens arrive.
       // Cache tensors borrow their owning result's memory, so keep the owners alive
@@ -158,7 +140,7 @@ private[nlp] final class T5Jvm(threads: Int, quantized: Boolean = false, uncache
             val self = (for (layer <- 0 until layers; kind <- cacheKinds.take(2))
               yield s"c_${layer}_$kind" -> tensor(current, s"p_${layer}_$kind")).toMap
             val stepResult = Using.resource(OnnxTensor.createTensor(environment, previous.map(Array(_)))) { stepIds =>
-              run(step.get, self ++ cross ++ Map("ids" -> stepIds, "mask" -> mask, "hidden" -> hidden))
+              run(step, self ++ cross ++ Map("ids" -> stepIds, "mask" -> mask, "hidden" -> hidden))
             }
             if (current ne primed) current.close()
             current = stepResult
@@ -168,7 +150,6 @@ private[nlp] final class T5Jvm(threads: Int, quantized: Boolean = false, uncache
           Result(input, tokens.toVector, tokenizer.decode(tokens.toArray, true))
         }
       } finally if (current ne primed) current.close()
-      }
     }.get
   }
 
