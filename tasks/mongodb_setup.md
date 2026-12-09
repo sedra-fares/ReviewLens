@@ -37,15 +37,6 @@ Updated `KafkaStreamConsumer.scala` to store validated reviews in MongoDB Atlas.
 - Configured MongoDB connections within Spark partitions.
 - Added checkpoint location configuration through `SPARK_CHECKPOINT_LOCATION`.
 
-Select the MongoDB sink explicitly. This streams validated, flat review documents to `reviewlens.reviews`. The default `local-json` mode runs NLP and writes enriched records locally with its own checkpoint.
-
-```sh
-export REVIEWLENS_STREAM_SINK=mongodb
-sbt -batch 'Test / runMain reviewlens.streaming.KafkaStreamConsumer reviews'
-```
-
-Set `MONGODB_URI` in your environment before launching. Use a separate `SPARK_CHECKPOINT_LOCATION` per MongoDB topic and keep it separate from the NLP JSON checkpoint. To replay data from a new checkpoint, set `REVIEWLENS_KAFKA_START=earliest`.
-
 ### 4. Review Validation
 
 Updated `ReviewValidator.scala` to ensure that `review_id` is not null or empty.
