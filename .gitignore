@@ -40,3 +40,4 @@ project/target/
 project/project/
 .bsp/
 .metals/
+/artifacts/live_nlp/
