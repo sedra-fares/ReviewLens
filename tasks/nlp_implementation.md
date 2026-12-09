@@ -1,0 +1,170 @@
+# NLP feedback implementation
+
+ReviewLens extracts grounded opinions about product features from validated Kafka reviews. If T5 retains no feature opinion, eligible text can receive general binary sentiment from Amazon DistilBERT. MongoDB remains the default sink for original reviews. The explicit local NLP sink preserves original review fields, stable feedback IDs, and checkpointed JSON output.
+
+## NLP workflow
+
+```mermaid
+flowchart LR
+    K[Kafka reviews] --> S[Spark Structured Streaming]
+    S --> P[Validate schema and preprocess text]
+    P --> T[FP32 T5 feature and opinion generation]
+    T --> G[Ground and validate feature opinions]
+    G -->|At least one retained pair| N[Normalize feature names]
+    G -->|No retained pair on an eligible review| D[Amazon DistilBERT general sentiment]
+    N --> U[Unified review and feedback envelope]
+    D --> U
+    U --> J[Local JSON batches and Spark checkpoint]
+```
+
+The Kafka consumer validates each review against the existing schema. In local NLP mode, its `foreachBatch` callback applies `FeedbackPipeline`, which preserves the original accepted review and preprocesses its text with Jsoup. Preprocessing removes recognized HTML and normalizes whitespace. The cleaned text retains negation, emojis, and technical punctuation. The active path assumes English. Inputs in other languages and code-heavy reviews can produce incomplete or spurious English outputs.
+
+## Model choices and grounding
+
+- T5 is the primary extractor because it supplies applicable features, opinions, and binary sentiments in the same output. The pinned `tafseer-nayeem/aspect-opinion-sentiment_AOS-triplet` revision is `e4fec879a129fd46de1c9822a7d8c25244781219`. The runtime uses the FP32 ONNX encoder, initial decoder, and cached decoder with the pinned DJL tokenizer and prompt. INT8 changed extracted opinions in validation. The runtime reuses model sessions, orders inputs by encoded length, and defaults to four ONNX threads and groups of four. The encoder budget is 512 tokens including the prompt. Greedy generation is capped at 250 tokens. Truncation can hide later opinions.
+- Grounding requires a resolvable feature and opinion in the cleaned text and a positive or negative native label. It filters malformed records, neutral output, missing or unsupported targets, simple factual predicates, and duplicate records. Grounding recovers a repeated phrase only when a directly supported occurrence can be identified. A contrast guard excludes some expectations. Source grounding can still attach words to the wrong product or fail to preserve a qualifier. See [semantic evaluation](../docs/nlp_evaluation.md).
+- `ReviewSentiment` loads the uncased English Amazon classifier `distilbert_base_uncased_finetuned_sentiment_amazon`, archive revision `en_5.2.0_3.0_1700338170740`. Amazon was selected for the general binary route after an archived comparison with other sentiment models and casing validation. Eligible nonblank reviews get this fallback only when T5 retains zero valid feature pairs. General feedback has a binary sentiment and null feature, opinion, and offset fields. It cannot express mixed sentiment or supply feature coverage. Failures stay visible in the T5 and fallback status fields. Reviews with no classified records still retain an envelope.
+
+## Unified feedback data contract
+
+Each accepted input produces one JSON envelope. All of these properties are present.
+
+| Property | Type and meaning |
+|---|---|
+| `review` | Original review object, with the fields listed below. |
+| `nlp_text` | String. The cleaned review body used for inference. |
+| `extraction_status` | String. `classified`, `inference_failure`, or the unclassified T5 status. |
+| `t5_status` | String. `feature_scored`, `insufficient_evidence`, `no_triplets`, `empty_text`, or `inference_failure`. |
+| `fallback_status` | String. `not_run`, `scored`, or `inference_failure`. |
+| `fallback_reason` | String or null. `t5_inference_failure`, `targetless_complaint`, `empty_preprocessed_text`, or `no_retained_feature_opinion`. |
+| `input_truncated` | Boolean. Whether T5 used less than the full cleaned input. |
+| `feedback` | Array of classified records, possibly empty. The exact record contract follows below. |
+
+The nested original review requires strings `review_id`, `asin`, `parent_asin`, `user_id`, `title`, and `text`; integer `rating`; 64-bit integer `timestamp`; date-time string `review_datetime`; 64-bit integer or null `helpful_vote`; and boolean `verified_purchase`. Review timestamps and feedback event timestamps use Spark's UTC session.
+
+Each envelope includes original accepted review fields, cleaned text, stage statuses, a truncation flag and classified records. Feature records preserve raw feature text, normalized feature, literal opinion evidence, model ID and revision, and UTF-16 half-open offsets into cleaned text. The default alias dictionary maps battery life and phone battery to battery, and display to screen. An external TSV can replace the dictionary.
+
+Feature feedback IDs derive from review ID, parent ASIN, both source spans and polarity. General feedback IDs derive from review ID and general scope. The sink writes all inference chunks as Spark JSON with explicit nulls into one staging directory. It atomically publishes the batch directory after the last chunk. A retry skips a committed directory only for the matching checkpoint and Kafka source. Keep one active writer per output root and a separate checkpoint for each topic or configuration.
+
+The following JSON Schema describes each element of the `feedback` array. It preserves the feature and general record constraints.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewLens unified classified feedback record",
+  "type": "object",
+  "required": ["feedback_id", "review_id", "parent_asin", "asin", "user_id", "event_timestamp", "feedback_type", "feature_raw", "feature_normalized", "opinion", "sentiment", "sentiment_model", "source_text", "nlp_text", "feature_start", "feature_end", "opinion_start", "opinion_end", "extraction_status", "fallback_reason", "model_version"],
+  "properties": {
+    "feedback_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "review_id": {"type": "string"},
+    "parent_asin": {"type": "string"},
+    "asin": {"type": "string"},
+    "user_id": {"type": "string"},
+    "event_timestamp": {"type": "string", "format": "date-time"},
+    "feedback_type": {"enum": ["feature", "general"]},
+    "feature_raw": {"type": ["string", "null"]},
+    "feature_normalized": {"type": ["string", "null"]},
+    "opinion": {"type": ["string", "null"]},
+    "sentiment": {"enum": ["positive", "negative"]},
+    "sentiment_model": {"type": "string"},
+    "source_text": {"type": "string"},
+    "nlp_text": {"type": "string"},
+    "feature_start": {"type": ["integer", "null"], "minimum": 0},
+    "feature_end": {"type": ["integer", "null"], "minimum": 0},
+    "opinion_start": {"type": ["integer", "null"], "minimum": 0},
+    "opinion_end": {"type": ["integer", "null"], "minimum": 0},
+    "extraction_status": {"const": "classified"},
+    "fallback_reason": {"type": ["string", "null"]},
+    "model_version": {"type": "string"}
+  },
+  "if": {"properties": {"feedback_type": {"const": "general"}}},
+  "then": {"properties": {
+    "feature_raw": {"type": "null"}, "feature_normalized": {"type": "null"}, "opinion": {"type": "null"},
+    "feature_start": {"type": "null"}, "feature_end": {"type": "null"}, "opinion_start": {"type": "null"}, "opinion_end": {"type": "null"},
+    "fallback_reason": {"enum": ["t5_inference_failure", "targetless_complaint", "no_retained_feature_opinion"]}
+  }},
+  "else": {"properties": {
+    "feature_raw": {"type": "string", "minLength": 1}, "feature_normalized": {"type": "string", "minLength": 1},
+    "opinion": {"type": "string", "minLength": 1}, "feature_start": {"type": "integer"},
+    "feature_end": {"type": "integer"}, "opinion_start": {"type": "integer"}, "opinion_end": {"type": "integer"},
+    "fallback_reason": {"type": "null"}
+  }},
+  "additionalProperties": false
+}
+```
+
+## Runtime setup
+
+Use Java 21, Scala 2.13.18, Spark 4.2.0 with Scala 2.13, and sbt 1.11.7. The verified Apple Silicon path uses Spark NLP Silicon 7.0.1, DJL Hugging Face Tokenizers 0.34.0, Jsoup 1.24.1 and ONNX Runtime Java 1.23.0. Standard x64 environments use the default Spark NLP artifact. Java 21 and Spark 4.2.0 fall outside the Spark NLP release's stated validation matrix. This repository has exercised the macOS ARM64 path. Use native x64 Java and Spark on Windows, or native Linux versions inside WSL, and run the smoke tests there. See the [Spark NLP installation guide](https://github.com/JohnSnowLabs/spark-nlp/blob/7.0.1/docs/en/install.md).
+
+```sh
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+export PATH="$JAVA_HOME/bin:$PATH"
+export SPARK_LOCAL_IP=127.0.0.1
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon compile
+```
+
+The regular sbt launch includes Spark SQL and uses the Java 21 fork settings. The test classpath also supplies Spark MLlib for local NLP inference. A thin `sbt package` deployment needs Spark and the external runtime jars on the Spark classpath. For the downloader and producer, install `requirements.txt` in a Python environment. See the [data preparation task](data_preparation.md).
+
+## Restore the pinned model files
+
+Copy the models from the team's approved private archive, checking the stored hashes before inference. The default paths can be overridden as listed below. Preserve provenance, tokenizers, the exported prompt and metadata with the models. Store weights and datasets outside Git.
+
+| Setting | Default local value |
+|---|---|
+| `REVIEWLENS_T5_GRAPHS` | `target/absa-study/final-t5-onnx` |
+| `REVIEWLENS_T5_TOKENIZER` | `target/absa-study/opinion-aware/aspect-opinion-sentiment_AOS-triplet/tokenizer.json` |
+| `REVIEWLENS_AMAZON_MODEL` | `target/sentiment-downloads/distilbert_base_uncased_finetuned_sentiment_amazon_en_5.2.0_3.0_1700338170740` |
+| `REVIEWLENS_T5_THREADS` / `REVIEWLENS_T5_BATCH_SIZE` | 4 / 4 |
+| `REVIEWLENS_NLP_MAX_BATCH_ROWS` / `REVIEWLENS_NLP_TRIGGER` | 32 / 1 second |
+| `REVIEWLENS_KAFKA_BOOTSTRAP` / `REVIEWLENS_KAFKA_START` | Uses `KAFKA_BOOTSTRAP_SERVERS` unless overridden, then falls back to 127.0.0.1:9092. New checkpoints start at latest by default. |
+| `REVIEWLENS_NLP_OUTPUT` | `artifacts/live_nlp/<topic>` |
+| `REVIEWLENS_STREAM_SINK` | `mongodb` for [flat review storage](mongodb_setup.md#3-spark-streaming-integration). Select `local-json` explicitly for NLP. |
+| `REVIEWLENS_FEATURE_ALIASES` | Optional UTF-8 TSV of feature and alias |
+
+The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. Model revisions are listed above.
+
+## Rebuild T5 assets
+
+For model recovery, use the pinned local Hugging Face snapshot with its tokenizer. The Python export was verified with Python 3.11, PyTorch 2.8.0, ONNX 1.18.0 and Transformers 4.55.0. Use a dedicated environment. From the repository root:
+
+```sh
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export REVIEWLENS_T5_SOURCE_MODEL=/path/to/pinned/hugging-face-snapshot
+export REVIEWLENS_T5_GRAPHS=/path/to/private/scratch/t5-graphs
+python -m tools.model_preparation.export_final_t5_onnx
+```
+
+The exporter writes the cached FP32 graphs, metadata and prompt. Use the pinned tokenizer JSON in the snapshot for `REVIEWLENS_T5_TOKENIZER`. The exporter accepts `--model-dir` and `--output-dir`. The Scala regression uses four tracked synthetic parity cases. The full reference generator remains in the private PR #6 archive.
+
+## Smoke and regression commands
+
+Run all three entry points to execute assertions. Plain `sbt test` compiles the test objects. The fixtures are synthetic and the inference tests use the pinned models.
+
+```sh
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
+  'Test / runMain reviewlens.nlp.TextPreprocessorTest' \
+  'Test / runMain reviewlens.nlp.NlpModelTest' \
+  'Test / runMain reviewlens.nlp.FeedbackPipelineTest'
+```
+
+## Kafka launch and checkpoints
+
+The original `sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews"` command runs the default MongoDB sink. Set `MONGODB_URI` and use a dedicated `SPARK_CHECKPOINT_LOCATION` for each MongoDB topic. See [MongoDB setup](mongodb_setup.md).
+
+For a local NLP run, choose a test topic and a fresh output root. Set `REVIEWLENS_KAFKA_START=earliest` before the first run to replay existing topic data. The local producer setting is `PRODUCER_REVIEWS_PER_SECOND=3`. See the [performance measurements](../docs/nlp_evaluation.md#streaming-performance).
+
+```sh
+export REVIEWLENS_STREAM_SINK=local-json
+export REVIEWLENS_NLP_OUTPUT=artifacts/live_nlp/reviews_test
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
+  'Test / runMain reviewlens.streaming.KafkaStreamConsumer reviews_test'
+```
+
+The output root binds its Spark checkpoint ID and Kafka broker/topic to its batch directory. Keep a single writer, the same mount paths, and both directories together on a filesystem that supports atomic moves. Existing unbound runs are rejected. Keep the old output and checkpoint intact and choose a fresh root with a deliberate starting offset. Starting from `earliest` can replay reviews already processed by the old run. A micro-batch that exceeds the inference limit is processed in chunks and published only after every chunk is written.
+
+For score reproduction, obtain the verified private checkpoint described in [NLP evaluation](../docs/nlp_evaluation.md#reproduce-the-audited-scores-from-saved-evidence).
+
+## Team integration boundary
+
+Keep Lana's shared review schema, identifiers, `parent_asin`, and event time. Count distinct review IDs for reviews, distinct user IDs for customers, and distinct feedback IDs for feature opinions. Keep Aya's flat MongoDB upserts and independent Spark checkpoint. A future enriched sink needs an agreed schema, upsert keys, retry policy, and its own throughput measurement. The [audited evaluation](../docs/nlp_evaluation.md) covers the local NLP path.

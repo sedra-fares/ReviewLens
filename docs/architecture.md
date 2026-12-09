@@ -31,6 +31,7 @@ Implemented:
 - Convert review_datetime into Spark TimestampType.
 - Validate incoming reviews before downstream processing.
 - Filter invalid review records.
+- In explicit local NLP mode, extract grounded T5 feature opinions or use conditional Amazon DistilBERT fallback. See the [NLP implementation](../tasks/nlp_implementation.md).
 
 Planned:
 - Integrate AI enrichment with the streaming pipeline.

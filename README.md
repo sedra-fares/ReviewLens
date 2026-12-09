@@ -41,6 +41,11 @@ ReviewLens processes customer reviews using Big Data technologies and NLP to ide
 - Probabilistic data structures.
 - Streamlit dashboard.
 
+## Local NLP development
+
+- [NLP implementation, setup and tests](tasks/nlp_implementation.md)
+- [Audited evaluation and Kafka benchmark](docs/nlp_evaluation.md)
+
 ## Team
 
 - Lana

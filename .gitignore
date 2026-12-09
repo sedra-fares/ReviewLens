@@ -40,3 +40,10 @@ project/target/
 project/project/
 .bsp/
 .metals/
+# Local review samples and evaluation output
+/artifacts/nlp/
+/artifacts/nlp_evaluation/
+/artifacts/live_nlp/
+
+# Previously generated local metadata reports
+/artifacts/product_metadata_exploration/
