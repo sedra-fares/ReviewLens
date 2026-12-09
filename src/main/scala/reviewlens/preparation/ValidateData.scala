@@ -284,20 +284,25 @@ object ValidateData {
         .agg(count(lit(1)).as("review_count"))
 
       val productCoverage = candidates
-        .select("parent_asin", "brand", "product_type")
+        .select(
+          "parent_asin",
+          "brand",
+          "product_type",
+          "selected_review_count"
+        )
         .join(reviewCounts, Seq("parent_asin"), "left")
         .na.fill(0L, Seq("review_count"))
 
       val brandCoverage = productCoverage
         .groupBy("brand")
         .agg(
+          countDistinct("parent_asin").as("total_products"),
+
           sum("review_count").as("total_reviews"),
-          count_if(col("review_count") >= 300)
-            .as("products_300"),
-          count_if(col("review_count") >= 500)
-            .as("products_500"),
-          count_if(col("review_count") >= 650)
-            .as("products_650")
+
+          count_if(
+            col("review_count").between(300, 500)
+          ).as("valid_products")
         )
 
       println("\n===== Brand Coverage =====")
@@ -308,13 +313,51 @@ object ValidateData {
 
       println(s"Unmatched reviews: $unmatchedReviews")
 
+      // Validate the final product catalog size
       require(
-        brandCoverage.count() == 10 &&
-          brandCoverage.filter(
-            col("products_300") < 5
-          ).count() == 0,
-        "Insufficient product coverage"
+        candidates.count() == 50,
+        "Expected exactly 50 products"
       )
+
+      // Validate unique product identifiers
+      require(
+        candidates.select("parent_asin").distinct().count() == 50,
+        "Duplicate product identifiers detected"
+      )
+
+      // Validate the number of brands
+      require(
+        brandCoverage.count() == 10,
+        "Expected exactly 10 brands"
+      )
+
+      // Validate product coverage per brand
+      require(
+        brandCoverage.filter(
+          col("total_products") =!= 5 ||
+            col("valid_products") =!= 5
+        ).count() == 0,
+        "Each brand must have exactly 5 valid products"
+      )
+
+      // Validate review counts per product
+      require(
+        productCoverage.filter(
+          !col("review_count").between(300, 500)
+        ).count() == 0,
+        "Each product must have between 300 and 500 reviews"
+      )
+
+      // Validate catalog counts against actual reviews
+      require(
+        productCoverage.filter(
+          col("selected_review_count").isNull ||
+            col("selected_review_count") =!= col("review_count")
+        ).count() == 0,
+        "Catalog review counts do not match actual review counts"
+      )
+
+      println("\nSUCCESS: Final product coverage validation passed.")
 
       // 14. Explore historical timestamp distribution
       println("\n===== Historical Review Coverage =====")

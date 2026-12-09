@@ -1,13 +1,14 @@
-
 from datasets import load_dataset
 from pathlib import Path
 from collections import Counter
 import json
 
+
 # Configuration
 REVIEWS_PER_CANDIDATE = 650
-REQUIRED_REVIEWS = 500
+REQUIRED_REVIEWS = 300
 PRODUCTS_PER_BRAND = 5
+MAX_SAVED_REVIEWS = 47_079
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,9 +28,12 @@ def load_candidates():
 
     candidates = {}
 
-    for path in CANDIDATES_PATH.glob("part-*.json"):
+    for path in sorted(CANDIDATES_PATH.glob("part-*.json")):
+
         with path.open(encoding="utf-8") as file:
+
             for line in file:
+
                 product = json.loads(line)
                 candidates[product["parent_asin"]] = product
 
@@ -45,26 +49,27 @@ def retrieve_reviews(candidates):
     counts = Counter()
     seen = set()
 
-
+    # Use a fixed dataset revision to improve reproducibility.
     base_url = (
-    "https://huggingface.co/datasets/"
-    "McAuley-Lab/Amazon-Reviews-2023/"
-    "resolve/758b2e8f09ca2239eeac8fb9cd9ea83d19785f7a/"
-    "raw_review_Electronics"
-)
+        "https://huggingface.co/datasets/"
+        "McAuley-Lab/Amazon-Reviews-2023/"
+        "resolve/758b2e8f09ca2239eeac8fb9cd9ea83d19785f7a/"
+        "raw_review_Electronics"
+    )
 
     parquet_files = [
-    f"{base_url}/full-{i:05d}-of-00034.parquet"
-    for i in range(34)
-]
+        f"{base_url}/full-{i:05d}-of-00034.parquet"
+        for i in range(34)
+    ]
 
+    # Stream the source dataset without downloading
+    # the entire Electronics dataset locally.
     dataset = load_dataset(
-    "parquet",
-    data_files=parquet_files,
-    split="train",
-    streaming=True
-)
-
+        "parquet",
+        data_files=parquet_files,
+        split="train",
+        streaming=True
+    )
 
     brands = {
         product["brand"]
@@ -75,14 +80,20 @@ def retrieve_reviews(candidates):
     saved = 0
 
     print("Retrieving targeted Electronics reviews...")
+    print(f"Maximum reviews per candidate: {REVIEWS_PER_CANDIDATE}")
+    print(f"Maximum total saved reviews: {MAX_SAVED_REVIEWS:,}")
 
-    with RAW_PATH.open("w", encoding="utf-8") as file:
+    # Exclusive creation prevents accidental overwriting
+    # of an existing raw dataset.
+    with RAW_PATH.open("x", encoding="utf-8") as file:
 
         for review in dataset:
 
             scanned += 1
             product_id = review.get("parent_asin")
 
+            # Keep reviews belonging to candidate products
+            # that have not reached the retrieval cap.
             if (
                     product_id in candidates
                     and counts[product_id] < REVIEWS_PER_CANDIDATE
@@ -90,8 +101,10 @@ def retrieve_reviews(candidates):
 
                 text = review.get("text")
 
+                # Exclude missing or empty review text.
                 if isinstance(text, str) and text.strip():
 
+                    # Identify duplicate reviews during retrieval.
                     review_key = (
                         product_id,
                         review.get("user_id"),
@@ -103,6 +116,7 @@ def retrieve_reviews(candidates):
 
                         seen.add(review_key)
 
+                        # Preserve the original review record.
                         file.write(
                             json.dumps(
                                 review,
@@ -113,27 +127,39 @@ def retrieve_reviews(candidates):
                         counts[product_id] += 1
                         saved += 1
 
-                        if (
-                                counts[product_id]
-                                == REVIEWS_PER_CANDIDATE
-                        ):
+                        # Stop at the configured saved-record cutoff.
+                        # This matches the size of the original
+                        # manually stopped retrieval.
+                        if saved >= MAX_SAVED_REVIEWS:
+
+                            print(
+                                f"\nConfigured retrieval limit reached: "
+                                f"{saved:,} reviews"
+                            )
+
+                            break
+
+                        # Report candidates reaching the buffered cap.
+                        if counts[product_id] == REVIEWS_PER_CANDIDATE:
+
                             print(
                                 f"Completed candidate: "
                                 f"{product_id}"
                             )
 
+            # Display retrieval progress.
             if scanned % 100_000 == 0:
+
                 print(
                     f"Scanned: {scanned:,} | "
                     f"Saved: {saved:,}"
                 )
 
-            # Stop once every brand has enough
-            # candidates reaching the buffered target.
+            # Stop early if every brand has enough candidates
+            # reaching the buffered retrieval target.
             if (
                     product_id in candidates
-                    and counts[product_id]
-                    == REVIEWS_PER_CANDIDATE
+                    and counts[product_id] == REVIEWS_PER_CANDIDATE
             ):
 
                 completed = Counter(
@@ -146,6 +172,12 @@ def retrieve_reviews(candidates):
                         completed[brand] >= PRODUCTS_PER_BRAND
                         for brand in brands
                 ):
+
+                    print(
+                        "\nAll brands reached the buffered "
+                        "retrieval target."
+                    )
+
                     break
 
     print(f"\nTotal scanned: {scanned:,}")
@@ -171,6 +203,8 @@ def show_summary(candidates, counts):
 
         count = counts[product_id]
 
+        # Products with at least 300 retrieved reviews
+        # are provisionally eligible for final selection.
         if count >= REQUIRED_REVIEWS:
             qualified[product["brand"]] += 1
 
@@ -186,6 +220,7 @@ def show_summary(candidates, counts):
         product["brand"]
         for product in candidates.values()
     }):
+
         print(
             f"{brand:15} | "
             f"{qualified[brand]} provisionally qualified products"
@@ -194,7 +229,17 @@ def show_summary(candidates, counts):
     print(f"\nDataset saved to: {RAW_PATH}")
 
 
+# 4. Main execution
 def main():
+
+    # Protect the existing dataset before starting retrieval.
+    if RAW_PATH.exists():
+
+        raise FileExistsError(
+            f"Dataset already exists: {RAW_PATH}\n"
+            "Back up or rename the existing file before "
+            "starting a new retrieval."
+        )
 
     candidates = load_candidates()
 
