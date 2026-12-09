@@ -3,7 +3,7 @@ package reviewlens.preparation
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-
+import org.apache.spark.sql.functions._
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import scala.collection.mutable.ArrayBuffer
@@ -21,7 +21,8 @@ object ValidateData {
 
     spark.sparkContext.setLogLevel("ERROR")
 
-    val inputPath = "data/processed/scala_cleaned_output"
+    val inputPath =
+      "data/processed/reviews_selected.jsonl"
 
     try {
       println("Validating Scala cleaned dataset...\n")
@@ -259,6 +260,124 @@ object ValidateData {
           "Cleaned dataset validation failed"
         )
       }
+
+      // 13. Validate candidate product coverage
+      val reviews = spark.read.json(inputPath)
+
+      val candidates = spark.read.json(
+        "data/processed/products.jsonl"
+      )
+
+      val unmatchedReviews = reviews.join(
+        candidates.select("parent_asin"),
+        Seq("parent_asin"),
+        "left_anti"
+      ).count()
+
+      require(
+        unmatchedReviews == 0,
+        "Reviews outside candidate products detected"
+      )
+
+      val reviewCounts = reviews
+        .groupBy("parent_asin")
+        .agg(count(lit(1)).as("review_count"))
+
+      val productCoverage = candidates
+        .select(
+          "parent_asin",
+          "brand",
+          "product_type",
+          "selected_review_count"
+        )
+        .join(reviewCounts, Seq("parent_asin"), "left")
+        .na.fill(0L, Seq("review_count"))
+
+      val brandCoverage = productCoverage
+        .groupBy("brand")
+        .agg(
+          countDistinct("parent_asin").as("total_products"),
+
+          sum("review_count").as("total_reviews"),
+
+          count_if(
+            col("review_count").between(300, 500)
+          ).as("valid_products")
+        )
+
+      println("\n===== Brand Coverage =====")
+
+      brandCoverage
+        .orderBy("brand")
+        .show(20, truncate = false)
+
+      println(s"Unmatched reviews: $unmatchedReviews")
+
+      // Validate the final product catalog size
+      require(
+        candidates.count() == 50,
+        "Expected exactly 50 products"
+      )
+
+      // Validate unique product identifiers
+      require(
+        candidates.select("parent_asin").distinct().count() == 50,
+        "Duplicate product identifiers detected"
+      )
+
+      // Validate the number of brands
+      require(
+        brandCoverage.count() == 10,
+        "Expected exactly 10 brands"
+      )
+
+      // Validate product coverage per brand
+      require(
+        brandCoverage.filter(
+          col("total_products") =!= 5 ||
+            col("valid_products") =!= 5
+        ).count() == 0,
+        "Each brand must have exactly 5 valid products"
+      )
+
+      // Validate review counts per product
+      require(
+        productCoverage.filter(
+          !col("review_count").between(300, 500)
+        ).count() == 0,
+        "Each product must have between 300 and 500 reviews"
+      )
+
+      // Validate catalog counts against actual reviews
+      require(
+        productCoverage.filter(
+          col("selected_review_count").isNull ||
+            col("selected_review_count") =!= col("review_count")
+        ).count() == 0,
+        "Catalog review counts do not match actual review counts"
+      )
+
+      println("\nSUCCESS: Final product coverage validation passed.")
+
+      // 14. Explore historical timestamp distribution
+      println("\n===== Historical Review Coverage =====")
+
+      reviews.agg(
+        min("review_datetime").as("earliest_review"),
+        max("review_datetime").as("latest_review")
+      ).show(truncate = false)
+
+      reviews
+        .withColumn(
+          "year",
+          year(timestamp_millis(col("timestamp")))
+        )
+        .groupBy("year")
+        .agg(count(lit(1)).as("review_count"))
+        .orderBy("year")
+        .show(50, truncate = false)
+
+      println("\nSUCCESS: Product coverage checks passed.")
 
       results.unpersist()
 

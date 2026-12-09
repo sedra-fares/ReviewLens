@@ -1,31 +1,30 @@
 # ReviewLens — Kafka Python Producer
 
-## 1. Overview
+## 1. Objective
 
-The Python producer simulates a real-time stream of Amazon product reviews by replaying historical reviews from the cleaned Electronics dataset into Apache Kafka at a configurable rate.
+Implement a Python Kafka producer that simulates real-time customer review streaming by replaying historical Amazon Electronics reviews at a configurable rate.
 
-The published reviews will be consumed by Spark Structured Streaming for real-time processing and analysis.
+The producer preserves the original review schema and timestamps for downstream Spark Structured Streaming processing.
 
-## 2. Architecture
+## 2. Data Flow
 
 ```text
-Raw Amazon Reviews Dataset
-          |
-          v
-Data Cleaning and Validation
-          |
-          v
-Chronologically Sorted JSONL
-          |
-          v
-Python Kafka Producer
-          |
-          v
-Kafka Topic: reviews
-          |
-          v
-Spark Structured Streaming
+Metadata-Driven Data Preparation
+              |
+     reviews_selected.jsonl
+              |
+     Python Kafka Producer
+              |
+            Kafka
+              |
+   Spark Structured Streaming
+              |
+    Validation and Enrichment
+              |
+        MongoDB Atlas
 ```
+
+Product metadata is loaded separately by Spark from `products.jsonl`.
 
 ## 3. Technologies
 
@@ -38,24 +37,28 @@ Spark Structured Streaming
 | python-dotenv | Environment configuration |
 | JSONL | Dataset storage format |
 
-## 4. Dataset Preparation
+## 4. Prepared Dataset
 
-The producer uses:
+**Input:** `data/processed/reviews_selected.jsonl`
 
-`data/processed/electronics_cleaned.jsonl`
+| Metric | Value |
+|---|---:|
+| Selected brands | 10 |
+| Selected products | 50 |
+| Products per brand | 5 |
+| Selected reviews | 24,336 |
+| Reviews per product | 300–500 |
+| Fields per review | 11 |
+| Invalid reviews | 0 |
+| Duplicate review IDs | 0 |
+| Out-of-order records | 0 |
+| Unmatched product references | 0 |
 
-Dataset statistics:
+Reviews cover February 2007 to April 2023 and are sorted globally by their original timestamps, followed by `review_id`.
 
-- Original reviews: 50,000
-- Removed reviews: 9
-- Valid cleaned reviews: 49,991
-- Fields per review: 11
-- Retention rate: 99.982%
-- Out-of-order timestamp transitions after sorting: 0
+The producer preserves the original review fields without adding product metadata. Spark adds `brand` and `product_type` during streaming enrichment.
 
-Reviews are sorted by their original timestamps in ascending order during data cleaning to support event-time processing.
-
-The producer preserves the original review timestamps and schema.
+See [Data Preparation](data_preparation.md) and [Data Schema](../docs/data_schema.md) for additional details.
 
 ## 5. Kafka Configuration
 
@@ -67,64 +70,54 @@ Kafka runs in a single Docker container using KRaft mode without ZooKeeper.
 | Container name | reviewlens-kafka |
 | Bootstrap server | 127.0.0.1:9092 |
 | Main topic | reviews |
-| Testing topic | reviews_test |
-| Partitions per topic | 3 |
+| Enrichment test topic | reviews_enrichment_test |
+| Main topic partitions | 3 |
+| Enrichment test partitions | 1 |
 | Replication factor | 1 |
 | Persistent volume | kafka_data |
 | Automatic topic creation | Disabled |
 
-Three partitions support parallel consumption. A replication factor of one is used because the development environment contains a single Kafka broker.
+Reviews from different brands and products are published to a shared topic.
 
-## 6. Environment Configuration
+Using `parent_asin` as the message key routes reviews belonging to the same parent product to the same partition under a stable partition configuration.
 
-Create a local `.env` file using `.env.example` as a template.
+## 6. Producer Implementation
 
-```dotenv
-KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092
-KAFKA_TOPIC=reviews
-PRODUCER_DATA_PATH=data/processed/electronics_cleaned.jsonl
-PRODUCER_REVIEWS_PER_SECOND=10
-```
-
-The local `.env` file should not be committed to Git.
-
-## 7. Producer Implementation
-
-The producer is implemented in `producer/producer.py`.
+**File:** `producer/producer.py`
 
 | Function | Responsibility |
 |---|---|
-| read_reviews() | Reads JSONL records individually using a generator. |
-| create_producer() | Initializes and configures the Kafka producer. |
-| replay_reviews() | Publishes reviews at a controlled rate. |
-| main() | Handles arguments, execution, statistics, errors and cleanup. |
+| `read_reviews()` | Reads JSONL records individually using a generator |
+| `create_producer()` | Initializes the Kafka producer |
+| `replay_reviews()` | Publishes reviews at a controlled rate |
+| `main()` | Handles execution, arguments, statistics, errors, and cleanup |
 
 ### Message Format
 
-- Key: parent_asin
-- Value: Complete review dictionary serialized as JSON.
+- Key: `parent_asin`.
+- Value: Complete 11-field review serialized as JSON.
 - Destination: Configured Kafka topic.
-
-Using `parent_asin` as the message key routes reviews belonging to the same parent product to the same partition under a stable partition configuration.
 
 ### Delivery Configuration
 
 - `acks="all"`: Waits for acknowledgment from all in-sync replicas.
 - `retries=3`: Retries temporary sending failures.
-- `enable_idempotence=True`: Prevents duplicates caused by producer retries.
-- Synchronous delivery confirmation: Waits for Kafka acknowledgment before proceeding.
+- `enable_idempotence=True`: Prevents duplicate records caused by producer retries.
+- Synchronous delivery confirmation ensures acknowledgment before proceeding.
 
 ### Controlled Replay
 
-The replay interval is calculated from the configured number of reviews per second.
+The producer calculates the replay interval from the configured reviews-per-second value.
 
-The producer uses `time.monotonic()` to measure elapsed time and adjusts the sleep duration accordingly.
+It uses `time.monotonic()` to measure elapsed time and adjusts the sleep duration accordingly.
 
-The optional replay limit is implemented using `itertools.islice()` to avoid reading unnecessary records.
+The optional `--limit` argument uses `itertools.islice()` to avoid reading unnecessary records.
 
-## 8. Setup Instructions
+The existing producer implementation supports the final dataset through environment configuration without requiring source code changes.
 
-Run the following commands from the project root.
+## 7. Setup and Execution
+
+Run all commands from the project root.
 
 ### Install Dependencies
 
@@ -132,13 +125,18 @@ Run the following commands from the project root.
 pip install -r requirements.txt
 ```
 
-### Configure Environment
+### Environment Configuration
 
-```powershell
-Copy-Item .env.example .env
+Create `.env` from `.env.example` if it does not already exist.
+
+```dotenv
+KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092
+KAFKA_TOPIC=reviews
+PRODUCER_DATA_PATH=data/processed/reviews_selected.jsonl
+PRODUCER_REVIEWS_PER_SECOND=3
 ```
 
-Prepare and validate the cleaned dataset using the data preparation scripts.
+The local `.env` file must not be committed to Git.
 
 ### Start Kafka
 
@@ -146,57 +144,51 @@ Prepare and validate the cleaned dataset using the data preparation scripts.
 docker compose up -d kafka
 ```
 
-### Create the Main Topic
+### Create Kafka Topics
+
+Main topic:
 
 ```powershell
-docker exec reviewlens-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic reviews --partitions 3 --replication-factor 1
+docker exec reviewlens-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic reviews --partitions 3 --replication-factor 1
 ```
 
-### Create the Testing Topic
+Enrichment testing topic:
 
 ```powershell
-docker exec reviewlens-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic reviews_test --partitions 3 --replication-factor 1
+docker exec reviewlens-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic reviews_enrichment_test --partitions 1 --replication-factor 1
 ```
 
-## 9. Running the Producer
+### Run the Producer
 
-### Display Available Arguments
+For isolated testing, set `KAFKA_TOPIC=reviews_enrichment_test` in `.env`.
 
 ```powershell
-python producer/producer.py --help
+python producer/producer.py --limit 30
 ```
 
-### Replay a Limited Number of Reviews
-
-```powershell
-python producer/producer.py --limit 100
-```
-
-### Replay the Entire Dataset
+For full dataset replay, configure the main topic and run:
 
 ```powershell
 python producer/producer.py
 ```
 
-For development testing, set `KAFKA_TOPIC=reviews_test` in `.env`.
-
-### Consume Published Messages
+### Verify Published Messages
 
 ```powershell
-docker exec reviewlens-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic reviews --from-beginning --max-messages 10
+docker exec reviewlens-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic reviews_enrichment_test --from-beginning --max-messages 10
 ```
 
-### Check Partition Offsets
+Check partition offsets:
 
 ```powershell
-docker exec reviewlens-kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server 127.0.0.1:9092 --topic reviews
+docker exec reviewlens-kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic reviews_enrichment_test
 ```
 
-## 10. Error Handling
+## 8. Error Handling
 
-The producer handles Kafka errors, invalid JSON records, dataset availability errors, invalid replay rates and manual interruptions.
+The producer handles Kafka connection errors, invalid JSON records, missing datasets, invalid replay rates, and manual interruptions.
 
-The Kafka producer connection is closed after normal execution or handled failures when it has been initialized.
+The producer connection is closed after normal execution or handled failures when initialized.
 
 | Exit Code | Meaning |
 |---|---|
@@ -205,69 +197,66 @@ The Kafka producer connection is closed after normal execution or handled failur
 | 2 | Invalid command-line arguments |
 | 130 | User interruption |
 
-## 11. Testing Results
+## 9. Testing Results
 
-| Test | Result |
-|---|---|
-| Kafka connectivity | Passed |
-| Topic persistence after container recreation | Passed |
-| Message production | Passed |
-| Message consumption | Passed |
-| Message schema verification | Passed |
-| Product key verification | Passed |
-| Chronological dataset ordering | Passed |
-| Invalid replay limit | Passed |
-| Kafka connection failure | Passed |
-| Graceful interruption | Passed |
-| Controlled replay performance | Passed |
-| Final replay limit regression test | Passed |
+### Producer Functionality
 
-### Performance Test
+Previously completed functionality tests include:
+
+- Kafka connectivity and topic persistence.
+- Message production and consumption.
+- Schema and product key verification.
+- Chronological dataset ordering.
+- Invalid replay limits and connection failures.
+- Graceful interruption and controlled replay.
+
+### Final Dataset Integration Test
 
 | Metric | Result |
 |---|---|
-| Configured rate | 10 reviews/sec |
-| Reviews published | 100 |
-| Actual duration | 10.10 seconds |
-| Actual throughput | 9.90 reviews/sec |
-| Target throughput achieved | 99.0% |
-| Confirmed delivery success rate | 100% |
+| Dataset | reviews_selected.jsonl |
+| Kafka topic | reviews_enrichment_test |
+| Configured rate | 3 reviews/sec |
+| Published reviews | 30 |
+| Actual duration | 10.02 seconds |
+| Actual throughput | 2.99 reviews/sec |
+| Delivery success rate | 100% |
+| Partition | 0 |
+| Message offsets | 0–29 |
 
-Partition distribution for the 100-review test:
+All 30 published reviews were successfully consumed, enriched by Spark, and stored in MongoDB.
 
-| Partition | Messages |
+Reprocessing the same Kafka messages produced no additional MongoDB review documents.
+
+## 10. Replay Rate Evaluation
+
+| Replay Rate | Estimated Full Dataset Duration |
 |---|---|
-| 0 | 33 |
-| 1 | 33 |
-| 2 | 34 |
+| 3 reviews/sec | 2h 15m 12s |
+| 5 reviews/sec | 1h 21m 7s |
+| 7 reviews/sec | 57m 57s |
+| 10 reviews/sec | 40m 34s |
 
-### Graceful Interruption Test
+These are theoretical replay durations for 24,336 reviews, excluding additional overhead.
 
-The producer was interrupted using Ctrl+C after successfully publishing 164 reviews.
+The default rate of three reviews per second provides an initial testing baseline. The sustainable end-to-end rate will be determined through throughput, latency, Kafka backlog, NLP inference, and database performance evaluation.
 
-All 164 messages were accounted for in Kafka, the producer connection was closed, and the process returned exit code 130.
+## 11. Known Limitations
 
-## 12. Known Limitations
-
-- The single-broker configuration does not provide broker-level fault tolerance.
+- The single Kafka broker does not provide broker-level fault tolerance.
 - Restarting the producer begins replay from the start of the dataset.
 - Producer idempotence does not prevent duplicates across independent replay executions.
-- Kafka guarantees ordering within individual partitions, not across the entire topic.
-- Synchronous delivery confirmation prioritizes simplicity and reliability over maximum throughput.
-- Missing or malformed environment variables may cause errors before the main exception handler executes.
-- The current Kafka listener configuration is intended for clients running on the host machine.
-- Performance at higher replay rates has not yet been benchmarked.
+- Kafka guarantees ordering within partitions, not across the entire topic.
+- Synchronous delivery prioritizes reliability over maximum throughput.
+- Some malformed configuration values may cause errors before the main exception handler executes.
+- Full-dataset streaming performance has not yet been evaluated.
 
-## 13. Next Stage
+## 12. Status and Next Steps
 
-Spark Structured Streaming integration has been implemented
-and tested successfully.
+**Status: Completed and tested.**
 
-The consumer reads Kafka messages, parses JSON records
-using the agreed schema, and filters invalid reviews.
+The producer successfully integrates with Kafka, Spark Structured Streaming, product metadata enrichment, and MongoDB storage.
 
-See [Spark Structured Streaming](spark_streaming.md)
-for implementation and testing details.
+The next stages include event-time processing, windowing, watermarking, NLP integration, and full-pipeline performance evaluation.
 
-The next stage is event-time processing, window-based
-aggregations, and watermarking.
+See [Spark Structured Streaming](spark_streaming.md) for integration details.
