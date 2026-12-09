@@ -24,6 +24,7 @@ Copy the models from the team's approved private archive, checking the stored ha
 | `REVIEWLENS_NLP_MAX_BATCH_ROWS` / `REVIEWLENS_NLP_TRIGGER` | 32 / 1 second |
 | `REVIEWLENS_KAFKA_BOOTSTRAP` / `REVIEWLENS_KAFKA_START` | 127.0.0.1:9092 / latest for a new checkpoint |
 | `REVIEWLENS_NLP_OUTPUT` | `artifacts/live_nlp/<topic>` |
+| `REVIEWLENS_STREAM_SINK` | `local-json` for NLP, or `mongodb` for [flat review storage](../tasks/mongodb_setup.md#3-spark-streaming-integration) |
 | `REVIEWLENS_FEATURE_ALIASES` | Optional UTF-8 TSV of feature and alias |
 
 The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. The T5 checkpoint and Amazon archive revision are recorded in [NLP architecture](nlp_architecture.md).

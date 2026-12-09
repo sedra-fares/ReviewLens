@@ -14,7 +14,7 @@ Spark validates Kafka reviews, preserves their original fields and enriches each
 
 ## 4. Storage and analytics
 
-MongoDB is the planned storage boundary. Preserve an original-review collection keyed by review ID and upsert feedback by deterministic feedback ID. Keep feature records and conditional general feedback separately attributable through the feedback type and model revision. General feedback represents the fallback slice and cannot stand in for a whole-cohort sentiment distribution.
+The optional MongoDB sink stores original reviews keyed by review ID. Enriched feedback is currently written to local JSON. For future MongoDB feedback storage, upsert separate feedback records by deterministic feedback ID. Keep feature records and conditional general feedback separately attributable through the feedback type and model revision. General feedback represents the fallback slice and cannot stand in for a whole-cohort sentiment distribution.
 
 Use Spark SQL and event-time windows for review counts, rating distributions, feature sentiment, and recurring complaints. Apply watermarks for late arrivals when stateful analytics are added. For complaint-frequency analytics, deduplicate the review and issue key as appropriate so several phrases from one reviewer do not inflate customer counts.
 
@@ -24,7 +24,7 @@ Count-Min Sketch will estimate complaint frequencies. HyperLogLog will estimate 
 
 Run a scheduled LLM reporting job over product and feature aggregates with evidence review IDs and representative text. Store immutable report versions with time window, generation timestamp and model/prompt version. Compare new periods against historical versions and propose emerging issues with supporting reviews. Product owners inspect evidence and approve, reject or revise proposed issues in the dashboard. Approved entries become part of the issue catalog.
 
-The dashboard also presents product and review statistics, sentiment trends, approximate-versus-exact counts, report versions and pending decisions. MongoDB writes, stateful analytics, LLM reporting and dashboard work are planned stages.
+The dashboard also presents product and review statistics, sentiment trends, approximate-versus-exact counts, report versions and pending decisions. MongoDB storage for enriched feedback, stateful analytics, LLM reporting and dashboard work are planned stages.
 
 ## 6. Team responsibilities
 
