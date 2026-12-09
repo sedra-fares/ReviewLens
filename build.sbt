@@ -11,7 +11,8 @@ libraryDependencies ++= Seq(
   "org.apache.spark" %% "spark-sql-kafka-0-10" % sparkVersion,
   "org.apache.spark" %% "spark-mllib" % sparkVersion % Provided,
   "com.johnsnowlabs.nlp" %% sparkNlpArtifact % "7.0.1",
-  "org.jsoup" % "jsoup" % "1.24.1"
+  "org.jsoup" % "jsoup" % "1.24.1",
+  "ai.djl.huggingface" % "tokenizers" % "0.34.0"
 )
 
 // Spark requires parser-combinators 2.x. Spark NLP's transitive Play
