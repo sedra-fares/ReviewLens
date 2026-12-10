@@ -20,7 +20,7 @@ object HLLAnalytics {
 
       val inputPath = sys.env.getOrElse(
         "SPARKSQL_INPUT_PATH",
-        "data/processed/scala_cleaned_output/part-*.txt"
+        "data/processed/reviews_selected.jsonl"
       )
 
       val outputPath = sys.env.getOrElse(
@@ -34,7 +34,8 @@ object HLLAnalytics {
 
       // Exact and approximate distinct reviewers per product
       val hllResultsDF = reviewsDF
-        .groupBy("asin", "parent_asin")
+        .filter("parent_asin IS NOT NULL AND user_id IS NOT NULL")
+        .groupBy("parent_asin")
         .agg(
           countDistinct("user_id")
             .alias("exact_distinct_reviewers"),
@@ -72,8 +73,7 @@ object HLLAnalytics {
         .orderBy(col("exact_distinct_reviewers").desc)
         .show(20, truncate = false)
 
-      // ===== HLL Evaluation Metrics =====
-
+      // HLL Evaluation Metrics
       val evaluationDF = resultsWithErrorsDF.agg(
         avg("absolute_error").alias("MAE"),
         avg("relative_error").alias("MRE"),

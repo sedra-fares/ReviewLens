@@ -21,7 +21,7 @@ object CountMinSketchAnalytics {
 
       val inputPath = sys.env.getOrElse(
         "SPARKSQL_INPUT_PATH",
-        "data/processed/scala_cleaned_output/part-*.txt"
+        "data/processed/reviews_selected.jsonl"
       )
 
       val outputPath = sys.env.getOrElse(
@@ -33,24 +33,25 @@ object CountMinSketchAnalytics {
         .schema(ReviewSchema.schema)
         .json(inputPath)
 
-      // Exact product review counts
+      // Exact product review counts using parent_asin
       val exactCounts = reviewsDF
-        .groupBy("asin", "parent_asin")
+        .filter("parent_asin IS NOT NULL")
+        .groupBy("parent_asin")
         .count()
         .withColumnRenamed("count", "exact_review_count")
 
       // Create Count-Min Sketch
       val cms = CountMinSketch.create(0.001, 0.99, 42)
 
-      // Add each product ASIN to the sketch
+      // Add each review's product identifier to the sketch
       reviewsDF
-        .select("asin")
+        .select("parent_asin")
         .collect()
         .foreach { row =>
-          val asin = row.getString(0)
+          val parentAsin = row.getString(0)
 
-          if (asin != null) {
-            cms.addString(asin)
+          if (parentAsin != null) {
+            cms.addString(parentAsin)
           }
         }
 
@@ -59,27 +60,22 @@ object CountMinSketchAnalytics {
 
       val cmsResults = products.map { row =>
 
-        val asin = row.getString(0)
-        val parentAsin = row.getString(1)
-        val exactCount = row.getLong(2)
+        val parentAsin = row.getString(0)
+        val exactCount = row.getLong(1)
 
         val estimatedCount = cms
-          .estimateCount(asin)
+          .estimateCount(parentAsin)
           .toLong
 
-        // Signed error: estimate - exact
         val signedError = estimatedCount - exactCount
 
-        // Absolute error for evaluation
         val absoluteError = math.abs(signedError)
 
-        // Absolute relative error
         val relativeError =
           if (exactCount == 0) 0.0
           else absoluteError.toDouble / exactCount
 
         (
-          asin,
           parentAsin,
           exactCount,
           estimatedCount,
@@ -92,7 +88,6 @@ object CountMinSketchAnalytics {
       import spark.implicits._
 
       val cmsResultsDF = cmsResults.toSeq.toDF(
-        "asin",
         "parent_asin",
         "exact_review_count",
         "cms_estimated_count",
@@ -108,8 +103,7 @@ object CountMinSketchAnalytics {
         .orderBy($"exact_review_count".desc)
         .show(20, truncate = false)
 
-      // ===== CMS Evaluation Metrics =====
-
+      // CMS Evaluation Metrics
       val evaluationDF = cmsResultsDF.agg(
         avg("absolute_error").alias("MAE"),
         avg("relative_error").alias("MRE"),
