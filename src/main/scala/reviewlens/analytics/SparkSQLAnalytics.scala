@@ -1,3 +1,4 @@
+
 package reviewlens.analytics
 
 import org.apache.spark.sql.SparkSession
@@ -18,7 +19,7 @@ object SparkSQLAnalytics {
 
       val inputPath = sys.env.getOrElse(
         "SPARKSQL_INPUT_PATH",
-        "data/processed/scala_cleaned_output/part-*.txt"
+        "data/processed/reviews_selected.jsonl"
       )
 
       val outputPath = sys.env.getOrElse(
@@ -26,24 +27,23 @@ object SparkSQLAnalytics {
         "data/analytics/spark_sql_results"
       )
 
-      // Read cleaned reviews
+      // Read selected and validated reviews
       val reviewsDF = spark.read
         .schema(ReviewSchema.schema)
         .json(inputPath)
 
       reviewsDF.createOrReplaceTempView("reviews")
 
-      // Exact product-level analytics
+      // Exact product-level analytics using parent_asin
       val productAnalytics = spark.sql(
         """
           SELECT
-            asin,
             parent_asin,
             COUNT(review_id) AS exact_review_count,
             COUNT(DISTINCT user_id) AS exact_distinct_reviewers,
             ROUND(AVG(rating), 2) AS average_rating
           FROM reviews
-          GROUP BY asin, parent_asin
+          GROUP BY parent_asin
           ORDER BY exact_review_count DESC
         """
       )
@@ -67,12 +67,13 @@ object SparkSQLAnalytics {
       println("===== Exact Rating Distribution =====")
       ratingDistribution.show(truncate = false)
 
-      // Save results
+      // Save product analytics
       productAnalytics.write
         .mode("overwrite")
         .option("header", "true")
         .csv(s"$outputPath/product_analytics")
 
+      // Save rating distribution
       ratingDistribution.write
         .mode("overwrite")
         .option("header", "true")
