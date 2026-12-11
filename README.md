@@ -50,10 +50,12 @@ Amazon Reviews and Product Metadata
                            |
               Validation and Enrichment
                            |
-              +------------+------------+
-              |                         |
-        MongoDB Reviews           NLP Processing
-                                        |
+                           |
+                     NLP Processing
+                           |
+                  MongoDB Atlas Reviews
+                       and Feedback
+                           |
                               Streaming Analytics
                               Windows / CMS / HLL
                                         |
@@ -64,7 +66,7 @@ Amazon Reviews and Product Metadata
                                Streamlit Dashboard
 ```
 
-The diagram represents the intended complete architecture, including components still under development.
+The integrated ingestion path runs through MongoDB Atlas. The analytics, reporting, and dashboard stages show the intended downstream architecture.
 
 ## Technology Stack
 
@@ -79,13 +81,13 @@ The diagram represents the intended complete architecture, including components 
 | Reporting | Large Language Models |
 | Dashboard | Streamlit |
 | Infrastructure | Docker Compose |
-| Development | Scala 2.13.18, Java 21, sbt 1.11.7 |
+| Development | Scala 2.13.18, sbt 1.11.7 |
 
 ## Getting Started
 
 ### 1. Install Dependencies
 
-Ensure Python, Java 21, sbt, and Docker are installed.
+Ensure Python, a JDK, sbt, and Docker are installed. See the [verified NLP runtime](tasks/nlp_implementation.md#runtime-setup).
 
 ```bash
 pip install -r requirements.txt
@@ -127,10 +129,14 @@ Console mode:
 sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews console latest"
 ```
 
-MongoDB mode, after configuring database access:
+Restore the [pinned model assets](tasks/nlp_implementation.md#restore-the-pinned-model-files) and make the local configuration available to the Spark process. On the Apple Silicon configuration used for integration testing, run:
 
 ```bash
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews mongodb latest"
+set -a
+. ./.env
+set +a
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
+  "Test / runMain reviewlens.streaming.KafkaStreamConsumer ${KAFKA_TOPIC:-reviews} mongodb latest"
 ```
 
 ### 6. Run the Producer
@@ -149,7 +155,7 @@ Replay the entire dataset:
 python producer/producer.py
 ```
 
-For isolated testing, use a dedicated Kafka topic, MongoDB collection, and checkpoint.
+For isolated testing, use a dedicated Kafka topic, MongoDB collection pair, and checkpoint.
 
 See the task documentation for detailed configuration and troubleshooting.
 
@@ -163,14 +169,13 @@ See the task documentation for detailed configuration and troubleshooting.
 - Python Kafka producer and Kafka integration.
 - Spark Structured Streaming ingestion and validation.
 - Broadcast stream–static metadata enrichment.
-- MongoDB storage using bulk upserts.
+- Integrated NLP and MongoDB Atlas storage for enriched reviews and feedback.
 - Configurable checkpoints and duplicate-prevention testing.
 
 ### In Progress and Next Steps
 
 - Event-time windows and watermarking.
-- NLP feature–opinion–sentiment extraction and normalization.
-- Product catalog and structured feedback storage.
+- Product catalog storage.
 - Spark SQL and batch analytics.
 - Count-Min Sketch and HyperLogLog evaluation.
 - Incremental LLM reporting.
@@ -192,7 +197,7 @@ See the task documentation for detailed configuration and troubleshooting.
 | Unique stored MongoDB reviews | 30 |
 | Duplicate documents after replay | 0 |
 
-The core Kafka–Spark–MongoDB pipeline has been successfully tested. Full-dataset streaming performance and downstream integration remain under development.
+The integrated NLP and Atlas benchmark is reported separately in the [evaluation guide](docs/nlp_evaluation.md#integrated-mongodb-benchmark). Full-dataset streaming performance and downstream integration remain under development.
 
 ## Documentation
 

@@ -112,33 +112,23 @@ Amazon Reviews 2023
                                   |
                           Enriched Reviews
                                   |
-              +-------------------+-------------------+
-              |                   |                   |
-           Console             MongoDB            Local NLP
-              |                   |                   |
-        Testing Output      Review Upserts       Text Preparation
-                                                      |
-                                               T5 AOS Extraction
-                                                      |
-                                              Conditional Amazon
-                                              DistilBERT Fallback
-                                                      |
-                                              Feature Normalization
-                                                      |
-                                              Structured Feedback
-                                                      |
-                                               Local JSON Output
+              +-------------------+
+              |                   |
+           Console           NLP Processing
+              |                   |
+        Testing Output      +-----+-----+
+                            |           |
+                      Atlas Reviews   Local JSON
+                       and Feedback
 ```
 
 The streaming consumer supports three independently selectable execution modes:
 
 - `console`: Displays enriched reviews for testing.
-- `mongodb`: Stores enriched reviews in MongoDB.
+- `mongodb`: Runs NLP and stores enriched reviews and feedback in Atlas. This is the default operational sink.
 - `local-json`: Performs NLP inference and publishes structured results locally.
 
 The combined consumer integrates metadata enrichment with all three execution modes.
-
-The MongoDB mode currently stores enriched reviews without running NLP. The local JSON mode performs NLP inference without writing feedback directly to MongoDB.
 
 ### 3.2 Target End-to-End Architecture
 
@@ -161,8 +151,6 @@ Broadcast Metadata Join
           |
 Enriched Reviews
           |
-          +--------------------------> MongoDB Reviews
-          |
 NLP Processing
           |
 Feature–Opinion–Sentiment Extraction
@@ -171,7 +159,7 @@ Feature Normalization
           |
 Structured Customer Feedback
           |
-          +--------------------------> MongoDB Feedback
+          +--------------------------> MongoDB Reviews and Feedback
           |
           +------------------+------------------+
           |                  |                  |
@@ -191,7 +179,7 @@ Structured Customer Feedback
 
 The target architecture represents the intended complete system.
 
-The individual NLP, Spark SQL, CMS, and HLL implementations are available. Their complete integration with streaming, MongoDB feedback storage, event-time processing, reporting, and dashboard visualization remains in progress.
+The individual NLP, Spark SQL, CMS, and HLL implementations are available. Downstream analytics, event-time processing, reporting, and dashboard visualization remain in progress.
 
 ## 4. System Components
 
@@ -283,9 +271,9 @@ Spark consumes incoming Kafka review messages, validates their structure, enrich
 - Detection of unmatched product references.
 - Micro-batch processing using `foreachBatch`.
 - Console testing mode.
-- MongoDB storage mode.
+- Integrated MongoDB NLP storage mode.
 - Local JSON NLP processing mode.
-- Configurable MongoDB collection.
+- Configurable review and feedback collections.
 - Bulk MongoDB upserts using `review_id`.
 - Checkpoint-based streaming recovery.
 - Configurable NLP inference batch limits.
@@ -297,8 +285,6 @@ Spark consumes incoming Kafka review messages, validates their structure, enrich
 
 #### Remaining Functionality
 
-- Validation of metadata propagation through NLP output.
-- Integration of NLP feedback storage with MongoDB.
 - Event-time windowed aggregations.
 - Watermarking and late-event handling.
 - Stateful streaming analytics.
@@ -306,11 +292,11 @@ Spark consumes incoming Kafka review messages, validates their structure, enrich
 - Storage of streaming analytical results.
 - Full-dataset performance and reliability evaluation.
 
-The combined streaming consumer preserves the existing NLP benchmark and checkpoint recovery interfaces.
+The consumer resumes from its Spark checkpoint. See the [historical benchmark compatibility note](nlp_evaluation.md#reproduce-in-an-isolated-test-environment).
 
 See [Spark Streaming](../tasks/spark_streaming.md) and [NLP Implementation](../tasks/nlp_implementation.md).
 
-**Status:** Implemented. Main and test source compilation passed after combining the metadata enrichment and NLP implementations. Combined runtime validation remains pending.
+**Status:** Implemented. Main and test source compilation passed after combining the metadata enrichment and NLP implementations. Integrated Atlas smoke and replay checks passed.
 
 ### 4.4 Stream–Static Product Metadata Enrichment
 
@@ -362,7 +348,7 @@ If a micro-batch contains reviews without matching product metadata, processing 
 
 The complete product metadata is maintained separately to avoid duplicating descriptions, specifications, and images in every review.
 
-**Status:** Implemented and tested before the combined consumer merge. Regression testing of the combined implementation remains pending.
+**Status:** Implemented and tested before the combined consumer merge. The integrated Atlas tests verified metadata through storage and replay.
 
 ### 4.5 NLP and Feature-Level Feedback Extraction
 
@@ -452,13 +438,11 @@ The implementation supports:
 
 The local output contains the original review, preprocessed text, extraction statuses, and associated feedback records.
 
-The intended enriched NLP contract also preserves `brand` and `product_type` in review and feedback records.
-
-The current NLP output contract requires metadata propagation changes and validation before this integration is considered complete.
+The joined `brand` and `product_type` are carried into the stored review and each feedback record.
 
 See [NLP Implementation](../tasks/nlp_implementation.md) and [NLP Evaluation](nlp_evaluation.md).
 
-**Status:** NLP implementation and local JSON streaming mode are implemented. Metadata propagation, MongoDB feedback storage, and combined runtime integration remain pending.
+**Status:** Integrated Atlas storage and optional local JSON output are implemented.
 
 ### 4.6 Event-Time Processing
 
@@ -558,77 +542,17 @@ The final parameters, analytical grouping strategy, and streaming state manageme
 
 ### 4.8 MongoDB Storage
 
-**Technologies:** MongoDB Atlas and MongoDB Scala Driver.
+The MongoDB Scala Driver writes to the Atlas `reviewlens` database. The writer initializes unique indexes on `reviews.review_id` and `feedback.feedback_id`. It also indexes feedback by `review_id` and by the compound key `parent_asin` and `feature_normalized`.
 
-MongoDB provides persistent storage for product metadata, processed reviews, structured feedback, analytical results, and generated reports.
+For each inference chunk, the writer completes these steps in order:
 
-The system uses a shared database named:
+1. Upsert current feedback by deterministic `feedback_id` using bulk replacement.
+2. Remove obsolete feedback using ordered bulk writes of up to 500 `DeleteManyModel` operations. Each operation matches one `review_id` and uses `$nin` to exclude current feedback IDs. A successful review with zero feedback deletes all feedback for that review. Cleanup skips any review with `inference_failure` from T5 or fallback, including a T5 failure with successful fallback.
+3. Upsert reviews by deterministic `review_id` using `$set` for pipeline-owned fields. Existing fields owned by other components are preserved.
 
-```text
-reviewlens
-```
+Write errors propagate to Spark, which commits a micro-batch only after its callback completes successfully. A failed micro-batch can be replayed from its checkpoint. With one active writer and stable input and configuration, deterministic IDs and upserts let replay converge without duplicate IDs. Writes across collections are non-atomic, so readers can observe an intermediate state. Atlas interruption between stages has not been tested.
 
-Different data entities are maintained in separate collections.
-
-| Collection | Purpose | Status |
-|---|---|---|
-| `products` | Complete product catalog | Planned |
-| `reviews` | Enriched customer reviews | Implemented and tested |
-| `feedback` | Structured NLP feedback records | Planned |
-| `analytics` | Analytical results | Proposed |
-| `reports` | Versioned LLM-generated reports | Proposed |
-
-The final downstream collection names and schemas will be confirmed during integration.
-
-#### Review Storage
-
-Spark writes enriched review records using bulk MongoDB operations.
-
-Each review is identified using its deterministic `review_id`.
-
-The application uses `ReplaceOneModel` with upsert enabled.
-
-Existing review documents are matched and replaced rather than inserting additional copies during repeated processing.
-
-A unique index on `review_id` should be maintained to enforce uniqueness at the database level.
-
-Review storage has been tested using an isolated collection by processing the same 30 Kafka messages twice.
-
-The final collection contained exactly 30 unique reviews with no missing product metadata.
-
-#### Product Storage
-
-The complete product catalog is intended to be stored separately using `parent_asin` as the unique product identifier.
-
-This allows analytics and dashboard components to retrieve product information without duplicating detailed metadata in review documents.
-
-#### Feedback Storage
-
-Structured NLP feedback is intended to be stored separately from base review documents.
-
-Each feedback record is identified by its deterministic `feedback_id`.
-
-A review may have multiple associated feedback records.
-
-Separating feedback from reviews prevents review replacement operations from overwriting downstream NLP results.
-
-#### Testing Isolation
-
-The system uses separate Kafka topics, MongoDB collections, and checkpoints for integration testing.
-
-The existing metadata enrichment test collection is:
-
-```text
-reviews_enrichment_test
-```
-
-Additional isolated collections may be created for product, feedback, analytics, and reporting tests.
-
-Production collections should not be used for experimental replay tests.
-
-See [MongoDB Setup](../tasks/mongodb_setup.md).
-
-**Status:** MongoDB review storage is implemented and tested. Product catalog, NLP feedback, analytics, and report storage integration remain pending.
+Use separate Kafka topics, collection pairs and checkpoints for smoke tests and deliberate replays. See the [run instructions](../tasks/nlp_implementation.md#run-the-integrated-pipeline). The full product catalog and downstream analytics and report collections remain separate integration work.
 
 ### 4.9 Spark SQL and Batch Analytics
 
@@ -761,13 +685,10 @@ Enriched Reviews
         |
         +--> Console Testing
         |
-        +--> MongoDB Review Storage
-        |
-        +--> Local NLP Processing
+        +--> NLP Processing
                     |
-              Structured Feedback
-                    |
-              Local JSON Output
+                    +--> MongoDB Atlas reviews and feedback
+                    +--> Local JSON output (diagnostic mode)
 ```
 
 The execution mode determines which output path is used by the streaming consumer.
@@ -854,7 +775,7 @@ All team members collaborate on component integration, testing, performance eval
 | Review retrieval | Python and Hugging Face Datasets |
 | Data processing language | Scala 2.13.18 |
 | Spark version | Apache Spark 4.2.0 |
-| Java version | Java 21 |
+| Verified integrated JVM | Java 17 on macOS ARM64 |
 | Build tool | sbt 1.11.7 |
 | Kafka producer | Python |
 | Message broker | Apache Kafka 3.9.1 |
@@ -895,7 +816,7 @@ All team members collaborate on component integration, testing, performance eval
 | MongoDB database | `reviewlens` |
 | Default MongoDB review collection | `reviews` |
 | MongoDB bulk write group size | 500 documents |
-| MongoDB checkpoint | `data/checkpoints/reviews` |
+| MongoDB checkpoint | `data/checkpoints/<topic>_nlp_mongodb` |
 | NLP trigger interval | 1 second |
 | NLP inference batch size | 4 |
 | NLP maximum processing chunk size | 32 |
@@ -912,7 +833,8 @@ All team members collaborate on component integration, testing, performance eval
 | `PRODUCTS_DATA_PATH` | Static product catalog |
 | `MONGODB_URI` | MongoDB connection URI |
 | `MONGODB_COLLECTION` | Target review collection |
-| `SPARK_CHECKPOINT_LOCATION` | MongoDB streaming checkpoint |
+| `MONGODB_FEEDBACK_COLLECTION` | Target feedback collection (default `feedback`) |
+| `REVIEWLENS_NLP_MONGO_CHECKPOINT` | MongoDB NLP streaming checkpoint |
 | `REVIEWLENS_KAFKA_BOOTSTRAP` | Streaming Kafka broker override |
 | `REVIEWLENS_KAFKA_START` | Initial streaming offsets |
 | `REVIEWLENS_STREAM_SINK` | Streaming execution mode |
@@ -959,29 +881,7 @@ The Kafka broker is resolved from `REVIEWLENS_KAFKA_BOOTSTRAP`, then `KAFKA_BOOT
 
 ### 8.4 Execution Examples
 
-Console testing:
-
-```bash
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test console earliest"
-```
-
-MongoDB review storage:
-
-```bash
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test mongodb earliest"
-```
-
-Local NLP processing:
-
-```bash
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test local-json earliest"
-```
-
-MongoDB mode requires a valid MongoDB connection URI.
-
-Local NLP mode requires the configured NLP model assets and tokenizer.
-
-The static product catalog must be available for all three main execution modes.
+See the [verified Apple Silicon commands](../tasks/nlp_implementation.md#run-the-integrated-pipeline) for starting Kafka, launching the integrated Atlas consumer, and running the producer. Use `console` to inspect enriched rows or `local-json` for isolated NLP output. All three modes require the static product catalog. The two NLP modes also require the pinned model assets.
 
 ### 8.5 Checkpoint Management
 
@@ -990,7 +890,7 @@ Each execution mode maintains its own checkpoint configuration.
 | Mode | Default Checkpoint |
 |---|---|
 | Console | `data/checkpoints/<topic>_console` |
-| MongoDB | `data/checkpoints/reviews` |
+| MongoDB | `data/checkpoints/<topic>_nlp_mongodb` |
 | Local NLP | `artifacts/live_nlp/<topic>/checkpoint` |
 
 The default local NLP batch output directory is:
@@ -1171,7 +1071,7 @@ Compilation does not replace runtime integration testing or execution of the NLP
 | MongoDB review storage | Implemented and tested |
 | Duplicate-prevention replay testing | Completed |
 | Combined streaming consumer | Compilation passed |
-| Combined consumer runtime testing | Pending |
+| Integrated Atlas consumer runtime testing | Passed on Apple Silicon |
 | Product catalog storage | Pending |
 | NLP component development | Implemented |
 | T5 feature–opinion–sentiment extraction | Implemented |
@@ -1179,8 +1079,8 @@ Compilation does not replace runtime integration testing or execution of the NLP
 | Feature normalization | Implemented |
 | NLP local JSON streaming | Implemented |
 | NLP checkpoint recovery | Implemented |
-| NLP metadata propagation | Pending completion and validation |
-| NLP MongoDB feedback storage | Pending |
+| NLP metadata propagation | Implemented and tested |
+| NLP MongoDB feedback storage | Implemented and tested |
 | Event-time windows | Pending |
 | Watermarking | Pending |
 | Spark SQL analytics | Implementation available; integration pending |
@@ -1197,11 +1097,7 @@ The offline preparation pipeline has been validated using all 24,336 selected re
 
 Kafka production, Spark metadata enrichment, and MongoDB review storage have been tested using 30 reviews.
 
-The combined streaming consumer has successfully passed main and test source compilation. Its three execution modes require runtime regression testing after the merge.
-
-The local NLP output contract must preserve product metadata before downstream integration is considered complete.
-
-The MongoDB execution mode currently stores enriched reviews without performing NLP inference. Direct NLP feedback storage in MongoDB remains an integration task.
+The integrated Atlas tests cover smoke, replay, and one optimized 300-review run on macOS ARM64. See the [performance results and limitations](nlp_evaluation.md#integrated-mongodb-benchmark).
 
 The selected dataset focuses on products with sufficient available customer feedback and does not represent the complete Electronics product population.
 
@@ -1213,7 +1109,7 @@ Original Amazon ratings, prices, and product information represent historical da
 
 The historical review distribution is uneven across years. Event-time window duration and watermark delay must account for this distribution.
 
-The current replay rate of three reviews per second is an initial configuration rather than a demonstrated maximum sustainable throughput.
+Three reviews per second is the tested nominal rate. The maximum sustainable rate has not been established.
 
 The complete system must be evaluated using:
 

@@ -248,25 +248,49 @@ Spark performs the following operations:
 5. Perform a broadcast stream–static join using `parent_asin`.
 6. Add `brand` and `product_type`.
 7. Validate metadata completeness.
-8. Write enriched reviews to MongoDB or display them in console testing mode.
+8. Run NLP and write reviews and feedback to Atlas in MongoDB mode, or display enriched rows in console mode.
 
 The original `review_datetime` is preserved as the event-time field for subsequent windowing and watermarking.
 
 ### 8.4 MongoDB Storage
 
-**Database:** `reviewlens`
+The `reviewlens` database holds separate collections, named `reviews` and `feedback` by default. Each document has a MongoDB-generated `_id`. Review and feedback event timestamps are serialized as UTC strings. The pipeline emits explicit nulls for nullable fields and omits the internal Kafka arrival time.
 
-**Default collection:** `reviews`
+#### Reviews
 
-The MongoDB review collection stores enriched review documents containing 13 application fields, plus MongoDB's automatically generated `_id`.
+The flat review document contains the 13 [enriched review fields](#4-enriched-review-schema) and the following six NLP fields. It can also contain unrelated fields maintained by downstream components.
 
-Reviews are written using bulk upsert operations based on `review_id`.
+| Field | Type | Meaning |
+|---|---|---|
+| `nlp_text` | String | Cleaned text used for inference |
+| `extraction_status` | String | `classified` when feedback is present, `inference_failure` when fallback was attempted without a label, otherwise the T5 status |
+| `t5_status` | String | `feature_scored`, `insufficient_evidence`, `no_triplets`, `empty_text`, or `inference_failure` |
+| `fallback_status` | String | `not_run`, `scored`, or `inference_failure` |
+| `fallback_reason` | String or null | `t5_inference_failure`, `targetless_complaint`, `empty_preprocessed_text`, or `no_retained_feature_opinion` |
+| `input_truncated` | Boolean | Whether T5 used less than the full cleaned text |
 
-A unique index on `review_id` should be configured to enforce review uniqueness at the database level.
+#### Feedback
 
-The current JSON-based MongoDB serialization represents `review_datetime` as a string. Spark parses it as a timestamp during streaming processing.
+Each review can contribute zero or more feedback documents. Join them to `reviews` on `review_id`.
 
-The complete product catalog is intended to be stored separately in a `products` collection using `parent_asin` as its unique identifier.
+| Fields | Type and meaning |
+|---|---|
+| `feedback_id` | 64-character hexadecimal SHA-256 identifier |
+| `review_id`, `parent_asin`, `asin`, `user_id` | String identifiers copied from the review |
+| `brand`, `product_type` | Required strings copied from the review's catalog join |
+| `event_timestamp` | UTC date-time string copied from `review_datetime` |
+| `feedback_type` | `feature` or `general` |
+| `feature_raw`, `feature_normalized`, `opinion` | Nonempty strings for feature feedback. Null for general feedback. |
+| `feature_start`, `feature_end`, `opinion_start`, `opinion_end` | Zero-based, half-open UTF-16 offsets into `nlp_text` for feature feedback. Null for general feedback. |
+| `sentiment` | `positive` or `negative` |
+| `sentiment_model`, `model_version` | String model identifier and pinned revision |
+| `source_text`, `nlp_text` | Original and cleaned review text |
+| `extraction_status` | `classified` |
+| `fallback_reason` | Null for feature feedback. For general feedback, `t5_inference_failure`, `targetless_complaint`, or `no_retained_feature_opinion`. |
+
+Feature IDs derive from the review ID, parent ASIN, feature and opinion spans, and polarity. General IDs derive from the review ID and general scope. The same input and extraction produce the same IDs.
+
+The optional local JSON sink stores the enriched review under `review`, the six NLP fields at the top level, and a `feedback` array with the same feedback fields. The operational Atlas sink stores the two document types separately. See [write ordering and indexes](architecture.md#48-mongodb-storage).
 
 ### 8.5 NLP Processing and Analytics
 
@@ -342,7 +366,7 @@ The final dataset covers historical reviews from February 2007 to April 2023.
 
 ### 10.3 MongoDB Storage and Replay Validation
 
-The enriched review storage test was performed using an isolated MongoDB collection named `reviews_enrichment_test`.
+The earlier enrichment-only storage test was performed using an isolated MongoDB collection named `reviews_enrichment_test`.
 
 | Metric | Initial Execution | Replay Execution |
 |---|---:|---:|
@@ -367,6 +391,6 @@ The product catalog, review schema and enriched review schema have been implemen
 
 The offline dataset validation covers all 24,336 selected reviews. The streaming enrichment, MongoDB storage and replay tests have been completed using a 30-review test dataset.
 
-Full-dataset streaming performance evaluation, event-time windowing, watermarking, product catalog storage and downstream NLP integration remain subsequent implementation tasks.
+The integrated NLP and Atlas path was validated separately through a [30-review replay and a 300-review performance run](nlp_evaluation.md#integrated-mongodb-benchmark). Full-dataset streaming evaluation, event-time windowing, watermarking, and Atlas product catalog storage remain open.
 
 Future changes affecting field names, data types, relationships or validation rules must be reflected in this document.
