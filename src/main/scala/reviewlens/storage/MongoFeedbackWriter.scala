@@ -7,7 +7,9 @@ import org.mongodb.scala.model.{
   IndexOptions,
   Indexes,
   ReplaceOneModel,
-  ReplaceOptions
+  ReplaceOptions,
+  UpdateOneModel,
+  UpdateOptions
 }
 
 import org.apache.spark.sql.SparkSession
@@ -102,6 +104,44 @@ final class MongoFeedbackWriter(
     }
   }
 
+  private def upsertReviews(documents: Seq[Document]): Unit = {
+
+    documents.grouped(500).foreach { group =>
+      val operations = group.map { document =>
+        new UpdateOneModel[Document](
+          Document("review_id" -> document.get("review_id")),
+          Document("$set" -> document),
+          UpdateOptions().upsert(true)
+        )
+      }
+
+      Await.result(reviews.bulkWrite(operations).toFuture(), timeout)
+    }
+  }
+
+  private def removeStaleFeedback(records: Vector[FeedbackPipeline.Enriched]): Unit = {
+
+    records.filterNot { record =>
+      record.t5_status == "inference_failure" ||
+        record.fallback_status == "inference_failure"
+    }.foreach { record =>
+      val reviewId = record.review.review_id
+      val currentIds = record.feedback.map(_.feedback_id).distinct
+
+      val filter =
+        if (currentIds.isEmpty) {
+          Document("review_id" -> reviewId)
+        } else {
+          Document(
+            "review_id" -> reviewId,
+            "feedback_id" -> Document("$nin" -> currentIds)
+          )
+        }
+
+      Await.result(feedback.deleteMany(filter).toFuture(), timeout)
+    }
+  }
+
   def write(
       records: Vector[FeedbackPipeline.Enriched]
   ): Unit = {
@@ -157,9 +197,14 @@ final class MongoFeedbackWriter(
             .map(value => Document(value))
         }
 
-      upsert(reviews, "review_id", reviewDocuments)
-
+      // Store all current feedback records.
       upsert(feedback, "feedback_id", feedbackDocuments)
+
+      // Remove obsolete feedback for successfully processed reviews.
+      removeStaleFeedback(records)
+
+      // Update original reviews and NLP processing statuses.
+      upsertReviews(reviewDocuments)
 
       println(
         s"MongoDB: ${reviewDocuments.size} reviews, " +
