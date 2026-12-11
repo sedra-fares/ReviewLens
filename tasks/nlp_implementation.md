@@ -1,23 +1,23 @@
 # NLP feedback implementation
 
-ReviewLens extracts grounded opinions about product features from validated Kafka reviews. If T5 retains no feature opinion, eligible text can receive general binary sentiment from Amazon DistilBERT. MongoDB remains the default sink for original reviews. The explicit local NLP sink preserves original review fields, stable feedback IDs, and checkpointed JSON output.
+ReviewLens extracts grounded opinions about product features from validated Kafka reviews. If T5 retains no feature opinion, eligible text can receive general binary sentiment from Amazon DistilBERT. MongoDB Atlas is the default operational sink for enriched reviews and feedback. Local JSON remains available for diagnostics.
 
 ## NLP workflow
 
 ```mermaid
 flowchart LR
     K[Kafka reviews] --> S[Spark Structured Streaming]
-    S --> P[Validate schema and preprocess text]
+    S --> P[Validate, enrich by parent ASIN, and preprocess text]
     P --> T[FP32 T5 feature and opinion generation]
     T --> G[Ground and validate feature opinions]
     G -->|At least one retained pair| N[Normalize feature names]
     G -->|No retained pair on an eligible review| D[Amazon DistilBERT general sentiment]
     N --> U[Unified review and feedback envelope]
     D --> U
-    U --> J[Local JSON batches and Spark checkpoint]
+    U --> M[Atlas reviews and feedback]
 ```
 
-The Kafka consumer validates each review against the existing schema. In local NLP mode, its `foreachBatch` callback applies `FeedbackPipeline`, which preserves the original accepted review and preprocesses its text with Jsoup. Preprocessing removes recognized HTML and normalizes whitespace. The cleaned text retains negation, emojis, and technical punctuation. The active path assumes English. Inputs in other languages and code-heavy reviews can produce incomplete or spurious English outputs.
+The Kafka consumer validates each review against the existing schema. In both NLP modes, its `foreachBatch` callback applies `FeedbackPipeline`, which preserves the original accepted review and preprocesses its text with Jsoup. Preprocessing removes recognized HTML and normalizes whitespace. The cleaned text retains negation, emojis, and technical punctuation. The active path assumes English. Inputs in other languages and code-heavy reviews can produce incomplete or spurious English outputs.
 
 ## Model choices and grounding
 
@@ -27,7 +27,7 @@ The Kafka consumer validates each review against the existing schema. In local N
 
 ## Unified feedback data contract
 
-Each accepted input produces one JSON envelope. All of these properties are present.
+The pipeline produces one internal envelope per accepted review. The local JSON sink serializes it, and the Atlas writer separates it into the [review and feedback collections](../docs/data_schema.md#84-mongodb-storage).
 
 | Property | Type and meaning |
 |---|---|
@@ -40,11 +40,11 @@ Each accepted input produces one JSON envelope. All of these properties are pres
 | `input_truncated` | Boolean. Whether T5 used less than the full cleaned input. |
 | `feedback` | Array of classified records, possibly empty. The exact record contract follows below. |
 
-The nested original review requires strings `review_id`, `asin`, `parent_asin`, `user_id`, `title`, and `text`; integer `rating`; 64-bit integer `timestamp`; date-time string `review_datetime`; 64-bit integer or null `helpful_vote`; and boolean `verified_purchase`. Review timestamps and feedback event timestamps use Spark's UTC session.
+The nested original review requires strings `review_id`, `asin`, `parent_asin`, `user_id`, `title`, and `text`; integer `rating`; 64-bit integer `timestamp`; date-time string `review_datetime`; 64-bit integer or null `helpful_vote`; and boolean `verified_purchase`. The original review also includes the catalog's nonempty `brand` and `product_type`. Both fields are copied into each feedback record. Review timestamps and feedback event timestamps use Spark's UTC session.
 
 Each envelope includes original accepted review fields, cleaned text, stage statuses, a truncation flag and classified records. Feature records preserve raw feature text, normalized feature, literal opinion evidence, model ID and revision, and UTF-16 half-open offsets into cleaned text. The default alias dictionary maps battery life and phone battery to battery, and display to screen. An external TSV can replace the dictionary.
 
-Feature feedback IDs derive from review ID, parent ASIN, both source spans and polarity. General feedback IDs derive from review ID and general scope. The sink writes all inference chunks as Spark JSON with explicit nulls into one staging directory. It atomically publishes the batch directory after the last chunk. A retry skips a committed directory only for the matching checkpoint and Kafka source. Keep one active writer per output root and a separate checkpoint for each topic or configuration.
+Feature feedback IDs derive from review ID, parent ASIN, both source spans and polarity. General feedback IDs derive from review ID and general scope. The local JSON sink writes all inference chunks as Spark JSON with explicit nulls into one staging directory. It atomically publishes the batch directory after the last chunk. A retry skips a committed directory only for the matching checkpoint and Kafka source. Keep one active writer per output root and a separate checkpoint for each topic or configuration.
 
 The following JSON Schema describes each element of the `feedback` array. It preserves the feature and general record constraints.
 
@@ -53,7 +53,7 @@ The following JSON Schema describes each element of the `feedback` array. It pre
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ReviewLens unified classified feedback record",
   "type": "object",
-  "required": ["feedback_id", "review_id", "parent_asin", "asin", "user_id", "event_timestamp", "feedback_type", "feature_raw", "feature_normalized", "opinion", "sentiment", "sentiment_model", "source_text", "nlp_text", "feature_start", "feature_end", "opinion_start", "opinion_end", "extraction_status", "fallback_reason", "model_version"],
+  "required": ["feedback_id", "review_id", "parent_asin", "asin", "user_id", "event_timestamp", "feedback_type", "feature_raw", "feature_normalized", "opinion", "sentiment", "sentiment_model", "source_text", "nlp_text", "feature_start", "feature_end", "opinion_start", "opinion_end", "extraction_status", "fallback_reason", "model_version", "brand", "product_type"],
   "properties": {
     "feedback_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "review_id": {"type": "string"},
@@ -75,7 +75,9 @@ The following JSON Schema describes each element of the `feedback` array. It pre
     "opinion_end": {"type": ["integer", "null"], "minimum": 0},
     "extraction_status": {"const": "classified"},
     "fallback_reason": {"type": ["string", "null"]},
-    "model_version": {"type": "string"}
+    "model_version": {"type": "string"},
+    "brand": {"type": "string", "minLength": 1},
+    "product_type": {"type": "string", "minLength": 1}
   },
   "if": {"properties": {"feedback_type": {"const": "general"}}},
   "then": {"properties": {
@@ -95,16 +97,15 @@ The following JSON Schema describes each element of the `feedback` array. It pre
 
 ## Runtime setup
 
-Use Java 21, Scala 2.13.18, Spark 4.2.0 with Scala 2.13, and sbt 1.11.7. The verified Apple Silicon path uses Spark NLP Silicon 7.0.1, DJL Hugging Face Tokenizers 0.34.0, Jsoup 1.24.1 and ONNX Runtime Java 1.23.0. Standard x64 environments use the default Spark NLP artifact. Java 21 and Spark 4.2.0 fall outside the Spark NLP release's stated validation matrix. This repository has exercised the macOS ARM64 path. Use native x64 Java and Spark on Windows, or native Linux versions inside WSL, and run the smoke tests there. See the [Spark NLP installation guide](https://github.com/JohnSnowLabs/spark-nlp/blob/7.0.1/docs/en/install.md).
+The verified integration used macOS ARM64, Eclipse Adoptium Java 17.0.20, Scala 2.13.18, Spark 4.2.0, sbt 1.11.7, Spark NLP Silicon 7.0.1, DJL Tokenizers 0.34.0, Jsoup 1.24.1 and ONNX Runtime Java 1.23.0. Use the test classpath for the local consumer and regressions because it supplies the provided Spark MLlib runtime.
 
 ```sh
-export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+export JAVA_HOME=$(/usr/libexec/java_home -v 17)
 export PATH="$JAVA_HOME/bin:$PATH"
-export SPARK_LOCAL_IP=127.0.0.1
-sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon compile
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon compile 'Test / compile'
 ```
 
-The regular sbt launch includes Spark SQL and uses the Java 21 fork settings. The test classpath also supplies Spark MLlib for local NLP inference. A thin `sbt package` deployment needs Spark and the external runtime jars on the Spark classpath. For the downloader and producer, install `requirements.txt` in a Python environment. See the [data preparation task](data_preparation.md).
+The build defaults to the standard Spark NLP artifact without the Silicon override. The integrated pipeline was not verified on x64, Windows, Linux/WSL, Java 21, or a distributed Spark deployment. A packaged deployment must supply Spark and the runtime jars. Install `requirements.txt` in a Python environment for the producer.
 
 ## Restore the pinned model files
 
@@ -119,7 +120,7 @@ Copy the models from the team's approved private archive, checking the stored ha
 | `REVIEWLENS_NLP_MAX_BATCH_ROWS` / `REVIEWLENS_NLP_TRIGGER` | 32 / 1 second |
 | `REVIEWLENS_KAFKA_BOOTSTRAP` / `REVIEWLENS_KAFKA_START` | Uses `KAFKA_BOOTSTRAP_SERVERS` unless overridden, then falls back to 127.0.0.1:9092. New checkpoints start at latest by default. |
 | `REVIEWLENS_NLP_OUTPUT` | `artifacts/live_nlp/<topic>` |
-| `REVIEWLENS_STREAM_SINK` | `mongodb` for [flat review storage](mongodb_setup.md#3-spark-streaming-integration). Select `local-json` explicitly for NLP. |
+| `REVIEWLENS_STREAM_SINK` | `mongodb` for integrated NLP and Atlas storage. Use `local-json` for local output. |
 | `REVIEWLENS_FEATURE_ALIASES` | Optional UTF-8 TSV of feature and alias |
 
 The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. Model revisions are listed above.
@@ -148,23 +149,55 @@ sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
   'Test / runMain reviewlens.nlp.FeedbackPipelineTest'
 ```
 
-## Kafka launch and checkpoints
+### Controlled Atlas cleanup regression
 
-The original `sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews"` command runs the default MongoDB sink. Set `MONGODB_URI` and use a dedicated `SPARK_CHECKPOINT_LOCATION` for each MongoDB topic. See [MongoDB setup](mongodb_setup.md).
-
-For a local NLP run, choose a test topic and a fresh output root. Set `REVIEWLENS_KAFKA_START=earliest` before the first run to replay existing topic data. The local producer setting is `PRODUCER_REVIEWS_PER_SECOND=3`. See the [performance measurements](../docs/nlp_evaluation.md#streaming-performance).
+With `MONGODB_URI` exported, run:
 
 ```sh
-export REVIEWLENS_STREAM_SINK=local-json
-export REVIEWLENS_NLP_OUTPUT=artifacts/live_nlp/reviews_test
 sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
-  'Test / runMain reviewlens.streaming.KafkaStreamConsumer reviews_test'
+  'Test / runMain reviewlens.nlp.MongoFeedbackWriterTest'
 ```
 
-The output root binds its Spark checkpoint ID and Kafka broker/topic to its batch directory. Keep a single writer, the same mount paths, and both directories together on a filesystem that supports atomic moves. Existing unbound runs are rejected. Keep the old output and checkpoint intact and choose a fresh root with a deliberate starting offset. Starting from `earliest` can replay reviews already processed by the old run. A micro-batch that exceeds the inference limit is processed in chunks and published only after every chunk is written.
+The test writes synthetic records to fresh UUID-suffixed collections in `reviewlens`, verifies that previously stored feedback survives either inference-failure status, and checks that a successful result with no feedback removes stale records. It does not load or alter any model and leaves the test collections for inspection.
 
-For score reproduction, obtain the verified private checkpoint described in [NLP evaluation](../docs/nlp_evaluation.md#reproduce-the-audited-scores-from-saved-evidence).
+## Run the integrated pipeline
+
+Restore the pinned models and prepared datasets, then configure the local `.env` from the repository example. Supply the Atlas URI privately and use an account that can create indexes and write to both collections. The producer reads `.env`. Spark reads the process environment. Use trusted shell-compatible assignments to export the file.
+
+For an isolated 30-review run, choose a fresh suffix and keep the same variables for both Spark and the producer. Start only Kafka with Docker Compose.
+
+```sh
+set -a
+. ./.env
+set +a
+export KAFKA_TOPIC=reviews_nlp_smoke_$(date +%Y%m%d_%H%M%S)
+export MONGODB_COLLECTION="$KAFKA_TOPIC"
+export MONGODB_FEEDBACK_COLLECTION="feedback_${KAFKA_TOPIC#reviews_}"
+export REVIEWLENS_NLP_MONGO_CHECKPOINT="data/checkpoints/$KAFKA_TOPIC"
+export PRODUCER_REVIEWS_PER_SECOND=3
+printf '%s\n' "$KAFKA_TOPIC"
+
+docker compose up -d --no-deps kafka
+docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --create --topic "$KAFKA_TOPIC" \
+  --partitions 1 --replication-factor 1
+
+sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
+  "Test / runMain reviewlens.streaming.KafkaStreamConsumer $KAFKA_TOPIC mongodb earliest"
+```
+
+After the integrated stream reports readiness, open a second terminal and run `KAFKA_TOPIC=YOUR_TEST_TOPIC PRODUCER_REVIEWS_PER_SECOND=3 python producer/producer.py --limit 30`, substituting the printed test topic. Verify both collections and the committed Kafka offsets, then use Ctrl+C in the Spark terminal. Use one active writer per collection pair. The MongoDB sink writes operational results to Atlas. The checkpoint stores Spark stream progress.
+
+The default MongoDB checkpoint is `data/checkpoints/<topic>_nlp_mongodb` unless `REVIEWLENS_NLP_MONGO_CHECKPOINT` overrides it. On restart, Spark uses the existing checkpoint. `earliest` and `latest` apply to fresh checkpoints only. Keep the broker, topic, output collections, and checkpoint consistent. A deliberate replay test sends the same inputs again at new Kafka offsets.
+
+For the optional `local-json` sink, set `REVIEWLENS_NLP_OUTPUT` to a fresh scratch root. It binds the checkpoint and source to the batch directory and publishes each completed batch atomically. Keep those directories together on a filesystem that supports atomic moves. The local sink requires the same product metadata as Atlas mode.
 
 ## Team integration boundary
 
-Keep Lana's shared review schema, identifiers, `parent_asin`, and event time. Count distinct review IDs for reviews, distinct user IDs for customers, and distinct feedback IDs for feature opinions. Keep Aya's flat MongoDB upserts and independent Spark checkpoint. A future enriched sink needs an agreed schema, upsert keys, retry policy, and its own throughput measurement. The [audited evaluation](../docs/nlp_evaluation.md) covers the local NLP path.
+Lana owns the prepared review and product catalog inputs. Preserve the 11-field producer contract, deterministic review IDs, `parent_asin`, and UTC event time. Spark adds metadata from the catalog, so the producer continues sending the original review schema.
+
+Aya consumes the Atlas `reviews` and `feedback` collections. Join on `review_id`, count distinct `review_id` for reviews and distinct `feedback_id` for feedback, and use `feedback_type` to distinguish feature evidence from review-level sentiment. See the [data contract](../docs/data_schema.md#84-mongodb-storage) and [write and recovery behavior](../docs/architecture.md#48-mongodb-storage).
+
+For cutover, Lana should confirm the `reviews` topic, input catalog coverage, starting offsets, and the fresh NLP checkpoint before producer startup. Aya should stop any legacy replacement writer, verify collection permissions and indexes, and decide which legacy reviews need an approved backfill. Use the [Atlas cutover checks](mongodb_setup.md#cutover-checks).
+
+When either review-level inference status is `inference_failure`, previously stored feedback may remain alongside a newly produced fallback record. Treat that review's feedback as potentially historical or mixed across attempts. The feedback schema has no attempt ID or freshness flag, so downstream consumers needing current-attempt-only results should exclude failed-status reviews from that view. Atlas product catalog storage and integration of Spark SQL, event-time windows, CMS/HLL, reports, and the dashboard remain open.
