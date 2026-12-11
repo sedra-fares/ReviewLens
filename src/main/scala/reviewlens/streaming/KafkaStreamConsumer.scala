@@ -10,14 +10,9 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.streaming.Trigger
 
-import org.mongodb.scala.MongoClient
-import org.mongodb.scala.bson.Document
-import org.mongodb.scala.model.{ReplaceOneModel, ReplaceOptions}
-
 import reviewlens.nlp.FeedbackPipeline
+import reviewlens.storage.MongoFeedbackWriter
 
-import scala.concurrent.Await
-import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
@@ -486,117 +481,86 @@ object KafkaStreamConsumer {
     }
   }
 
-  // 8. MongoDB storage mode
+  // 8. Integrated NLP and MongoDB storage mode
 
   private def streamToMongo(
-                             spark: SparkSession,
-                             broker: String,
-                             topic: String,
-                             offset: String,
-                             products: DataFrame
-                           ): Unit = {
+      spark: SparkSession,
+      broker: String,
+      topic: String,
+      offset: String,
+      products: DataFrame
+  ): Unit = {
 
-    val enriched = enrichReviews(
-      readReviews(spark, broker, topic, offset, None),
-      products
-    ).drop("_arrival_ms")
+    val mongoUri = sys.env.getOrElse(
+      "MONGODB_URI",
+      throw new RuntimeException("MONGODB_URI is not configured")
+    )
 
-    val query = enriched.writeStream
-      .outputMode("append")
-      .foreachBatch { (batch: DataFrame, id: Long) =>
+    val settings = FeedbackPipeline.fromEnvironment()
 
-        val cached = batch.cache()
+    val checkpoint = sys.env.getOrElse(
+      "REVIEWLENS_NLP_MONGO_CHECKPOINT",
+      s"data/checkpoints/${topic}_nlp_mongodb"
+    )
 
-        try {
-
-          validateEnrichment(cached, id)
-
-          cached.show(3, false)
-
-          cached.toJSON.foreachPartition(
-            (jsonIterator: Iterator[String]) => {
-
-              if (jsonIterator.hasNext) {
-
-                val mongoUri = sys.env.getOrElse(
-                  "MONGODB_URI",
-                  throw new RuntimeException(
-                    "MONGODB_URI is not configured"
-                  )
-                )
-
-                val client = MongoClient(mongoUri)
-
-                try {
-
-                  val collection = client
-                    .getDatabase("reviewlens")
-                    .getCollection(
-                      sys.env.getOrElse(
-                        "MONGODB_COLLECTION",
-                        "reviews"
-                      )
-                    )
-
-                  jsonIterator.grouped(500).foreach {
-                    jsonBatch =>
-
-                      val documents = jsonBatch.map(
-                        value => Document(value)
-                      ).toList
-
-                      val operations = documents.map {
-                        document =>
-
-                          new ReplaceOneModel[Document](
-                            Document(
-                              "review_id" ->
-                                document.get("review_id")
-                            ),
-                            document,
-                            ReplaceOptions().upsert(true)
-                          )
-                      }
-
-                      val result = Await.result(
-                        collection
-                          .bulkWrite(operations)
-                          .toFuture(),
-                        30.seconds
-                      )
-
-                      println(
-                        s"Processed ${documents.size} reviews using upsert. " +
-                          s"Matched: ${result.getMatchedCount}, " +
-                          s"Modified: ${result.getModifiedCount}, " +
-                          s"Upserted: ${result.getUpserts.size}"
-                      )
-                  }
-
-                } finally {
-                  client.close()
-                }
-              }
-            }
-          )
-
-        } finally {
-          cached.unpersist()
-        }
-      }
-      .option(
-        "checkpointLocation",
-        sys.env.getOrElse(
-          "SPARK_CHECKPOINT_LOCATION",
-          "data/checkpoints/reviews"
-        )
+    Using.resource(
+      new MongoFeedbackWriter(
+        spark,
+        mongoUri,
+        "reviewlens",
+        sys.env.getOrElse("MONGODB_COLLECTION", "reviews"),
+        sys.env.getOrElse("MONGODB_FEEDBACK_COLLECTION", "feedback")
       )
-      .start()
+    ) { writer =>
 
-    println("Kafka stream started!")
+      writer.initialize()
 
-    try query.awaitTermination()
-    finally if (query.isActive) query.stop()
+      Using.resource(FeedbackPipeline.open(spark, settings)) { pipeline =>
+
+        val enriched = enrichReviews(
+          reviews(spark, broker, topic, offset, settings.maxBatchRows),
+          products
+        )
+
+        val query = enriched.writeStream
+          .outputMode("append")
+          .option("checkpointLocation", checkpoint)
+          .trigger(
+            Trigger.ProcessingTime(
+              sys.env.getOrElse("REVIEWLENS_NLP_TRIGGER", "1 second")
+            )
+          )
+          .foreachBatch { (batch: DataFrame, id: Long) =>
+
+            val cached = batch.cache()
+
+            try {
+              validateEnrichment(cached, id)
+
+              pipeline.processChunks(cached).foreach { result =>
+                writer.write(result.records)
+
+                println(
+                  s"NLP batch $id: " +
+                    s"reviews=${result.records.size}, " +
+                    s"feedback=${result.records.map(_.feedback.size).sum}, " +
+                    s"fallback=${result.fallbackRows}, " +
+                    f"T5=${result.t5Seconds}%.2fs, " +
+                    f"fallbackTime=${result.fallbackSeconds}%.2fs"
+                )
+              }
+            } finally {
+              cached.unpersist()
+            }
+          }
+          .start()
+
+        println("Integrated NLP MongoDB stream started!")
+
+        try query.awaitTermination()
+        finally if (query.isActive) query.stop()
+      }
+    }
   }
 
   // 9. Main execution
@@ -635,7 +599,7 @@ object KafkaStreamConsumer {
     )
 
     val defaultMaster =
-      if (sink == "local-json") "local[2]"
+      if (sink == "local-json" || sink == "mongodb") "local[2]"
       else "local[*]"
 
     val spark = SparkSession.builder()
