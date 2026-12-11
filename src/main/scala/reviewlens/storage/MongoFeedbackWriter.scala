@@ -4,6 +4,7 @@ package reviewlens.storage
 import org.mongodb.scala._
 import org.mongodb.scala.bson.Document
 import org.mongodb.scala.model.{
+  DeleteManyModel,
   IndexOptions,
   Indexes,
   ReplaceOneModel,
@@ -121,24 +122,30 @@ final class MongoFeedbackWriter(
 
   private def removeStaleFeedback(records: Vector[FeedbackPipeline.Enriched]): Unit = {
 
-    records.filterNot { record =>
+    val eligible = records.filterNot { record =>
       record.t5_status == "inference_failure" ||
         record.fallback_status == "inference_failure"
-    }.foreach { record =>
-      val reviewId = record.review.review_id
-      val currentIds = record.feedback.map(_.feedback_id).distinct
+    }
 
-      val filter =
-        if (currentIds.isEmpty) {
-          Document("review_id" -> reviewId)
-        } else {
-          Document(
-            "review_id" -> reviewId,
-            "feedback_id" -> Document("$nin" -> currentIds)
-          )
-        }
+    eligible.grouped(500).foreach { group =>
+      val operations = group.map { record =>
+        val reviewId = record.review.review_id
+        val currentIds = record.feedback.map(_.feedback_id).distinct
 
-      Await.result(feedback.deleteMany(filter).toFuture(), timeout)
+        val filter =
+          if (currentIds.isEmpty) {
+            Document("review_id" -> reviewId)
+          } else {
+            Document(
+              "review_id" -> reviewId,
+              "feedback_id" -> Document("$nin" -> currentIds)
+            )
+          }
+
+        new DeleteManyModel[Document](filter)
+      }
+
+      Await.result(feedback.bulkWrite(operations).toFuture(), timeout)
     }
   }
 
