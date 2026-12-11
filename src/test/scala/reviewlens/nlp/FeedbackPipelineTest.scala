@@ -46,10 +46,30 @@ object FeedbackPipelineTest {
     assert(project("Camera is fine.","camera:wonderful:positive").retained.isEmpty)
 
     val text="The display is good but flickers."
-    val original = Original("fixture-id","child","parent","user",4,"Title",text,1000L,new Timestamp(1000L),None,true)
+    val original = Original(
+      "fixture-id",
+      "child",
+      "parent",
+      "user",
+      4,
+      "Title",
+      text,
+      1000L,
+      new Timestamp(1000L),
+      None,
+      true,
+      "test-brand",
+      "smartphone"
+    )
     val input = Prepared(original,text)
     val evidence = Evidence("feature_scored",false,project(text,"display:good:positive,display:flickers:negative"),"",text)
     val result = resolve(input,evidence,None,attempted=false,defaultAliases)
+    assert(result.review.brand == "test-brand")
+    assert(result.review.product_type == "smartphone")
+    assert(result.feedback.forall(f =>
+      f.brand == original.brand &&
+      f.product_type == original.product_type
+    ))
     assert(result.review==original && result.feedback.size==2 && result.feedback.map(_.sentiment).toSet==Set("positive","negative"))
     assert(result.feedback.forall(_.feature_normalized.contains("screen")) && result.feedback.forall(_.feature_raw.contains("display")))
     assert(result.feedback.forall(r => text.substring(r.opinion_start.get,r.opinion_end.get)==r.opinion.get))
@@ -59,6 +79,8 @@ object FeedbackPipelineTest {
     assert(fallbackIndices(Vector(evidence,cue,Evidence("empty_text",false,EmptyProjection,""),
       Evidence("inference_failure",false,EmptyProjection,""))) == Vector(1,3))
     val general = resolve(input,cue,Some("negative"),attempted=true,defaultAliases)
+    assert(general.feedback.head.brand == original.brand)
+    assert(general.feedback.head.product_type == original.product_type)
     assert(general.feedback.head.fallback_reason.contains("targetless_complaint") && general.feedback.head.feature_raw.isEmpty)
     assert(general.feedback.head.opinion.isEmpty && general.feedback.head.feedback_type=="general")
     val failed = resolve(input,cue,None,attempted=true,defaultAliases)
