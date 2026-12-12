@@ -101,7 +101,8 @@ object LlmClientTest {
     withResponse(200, basic.toString)(result =>
       assert(result.toOption.get.usage.contains(TokenUsage(None, Some(7), None))))
 
-    Seq("not JSON", "null", "{}", response("{} {}").toString, response("[]").toString).foreach { payload =>
+    Seq("not JSON", "null", "{}", response("{} {}").toString, response("[]").toString,
+      response("""{"feature":"battery","feature":"screen"}""").toString).foreach { payload =>
       withResponse(200, payload)(result => assert(result == Left(MalformedResponse)))
     }
     withResponse(200, response("{}", "length").toString)(result => assert(result == Left(IncompleteCompletion)))
@@ -114,7 +115,25 @@ object LlmClientTest {
       400 -> UnexpectedStatus(400), 307 -> UnexpectedStatus(307)).foreach { case (status, expected) =>
       withResponse(status, s"response contains $fakeKey")(result => assert(result == Left(expected)))
     }
+    val providerMessage = "Failed to generate JSON. Please adjust your prompt. See 'failed_generation' for more details."
+    val cause = "max completion tokens reached before generating a valid document"
+    val providerError = mapper.createObjectNode()
+    val error = providerError.putObject("error").put("code", "json_validate_failed")
+      .put("message", providerMessage).put("failed_generation", cause)
+    withResponse(400, providerError.toString)(result => assert(result == Left(UnexpectedStatus(400,
+      Some(ProviderDetail(Some("json_validate_failed"), Some(providerMessage), Some(cause)))))))
+    error.put("failed_generation", "")
+    withResponse(400, providerError.toString)(result => assert(result == Left(UnexpectedStatus(400,
+      Some(ProviderDetail(Some("json_validate_failed"), Some(providerMessage), Some("empty failed generation")))))))
+    error.put("failed_generation", s"Authorization: Bearer $fakeKey; mongodb://private; customer excerpt")
+      .put("message", "private@example.invalid")
+    withResponse(400, providerError.toString)(result => assert(result == Left(UnexpectedStatus(400,
+      Some(ProviderDetail(Some("json_validate_failed"), None, None))))))
+    error.put("code", fakeKey)
+    withResponse(400, providerError.toString)(result => assert(result == Left(UnexpectedStatus(400))))
+    withResponse(400, "")(result => assert(result == Left(UnexpectedStatus(400))))
     withResponse(429, "limited", Some("4"))(result => assert(result == Left(RateLimited(Some(4)))))
+    withResponse(429, "limited", Some("Sat, 01 Jan 2000 00:00:00 GMT"))(result => assert(result == Left(RateLimited(Some(0)))))
     withResponse(429, "limited", Some(fakeKey))(result => assert(result == Left(RateLimited(None))))
     withResponse(200, success.toString, slowBody = true)(result => assert(result == Left(TimedOut)))
     println("PASS LLM configuration, strict request, token usage, malformed and incomplete replies, HTTP errors, and timeout")

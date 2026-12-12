@@ -144,7 +144,7 @@ Prepared Reviews -> Python Producer -> Kafka
                                         |
                           LLM + Previous Reports
                                         |
-                             MongoDB reports
+                             MongoDB feature_reports + issues
                                         |
                             Streamlit Dashboard
 ```
@@ -512,7 +512,8 @@ Different data entities are maintained in separate collections.
 | `feedback` | Structured NLP feedback | Implemented and tested |
 | `review_windows` | Product-level historical rating aggregations | Implemented and tested |
 | `analytics` | Analytical results | Proposed |
-| `reports` | Versioned LLM-generated reports | Proposed |
+| `feature_reports` | Immutable, versioned reports and submitted feedback IDs by scope | Implemented |
+| `issues` | Scoped issues and unique supporting feedback IDs | Implemented |
 
 #### Window Storage
 
@@ -554,34 +555,11 @@ Spark SQL results are intended to provide structured evidence for the dashboard 
 
 ### 4.10 Incremental LLM Reporting
 
-The LLM reporting component generates structured product-level summaries using analytical results and extracted customer feedback.
+The standalone Scala job polls MongoDB independently of Spark streaming, event-time windows and NLP ingestion. It checks each product-feature or product-general scope for usable feedback IDs absent from committed report versions. Sequential passes resume at the next scope when a request limit is reached.
 
-The intended reporting workflow is:
+For an eligible scope, the job reads previous report and issue context, asks the statistics provider for exact counts at a matching cutoff, generates a scoped report, validates references and commits the version and issue updates together. MongoDB retains the submitted feedback IDs. Failed requests and trimmed evidence remain pending. A manual one-pass mode can include singletons.
 
-1. Retrieve the latest product analytics.
-2. Retrieve relevant structured customer feedback.
-3. Identify frequently discussed features and complaints.
-4. Retrieve the previous report for the same product, when available.
-5. Compare current evidence with historical findings.
-6. Identify newly observed or changing feedback patterns.
-7. Generate an updated product report.
-8. Store the report as a new version.
-
-Reports may include:
-
-- Overall customer feedback summary.
-- Frequently discussed product features.
-- Main product strengths.
-- Main customer complaints.
-- Feature-level sentiment patterns.
-- Changes compared with previous reporting periods.
-- Potential emerging issues supported by customer feedback.
-
-Historical report versions allow the system to track changes in customer opinions over time.
-
-The LLM summarizes and interprets analytical evidence rather than replacing Spark calculations.
-
-**Status:** Planned.
+**Integration status.** Discovery, execution and transactional persistence are implemented. Production generation waits for Spark to expose verified full-scope feedback sentiment counts and cutoff alignment. Commands, demonstration defaults, limits and restart behavior are in the [reporting guide](llm_reporting.md#standalone-reporting-job).
 
 ### 4.11 Dashboard
 
@@ -655,7 +633,7 @@ MongoDB reviews + normalized feedback + review_windows
                          |
                 Analytical Results
                          |
-          LLM + Previous Reports -> MongoDB reports
+          LLM + Previous Reports -> MongoDB feature_reports + issues
                          |
                   Streamlit Dashboard
 ```
@@ -1074,7 +1052,7 @@ All clean runs passed aggregate count, uniqueness and rating consistency checks.
 | Count-Min Sketch | Implementation available; integration pending |
 | HyperLogLog | Implementation available; integration pending |
 | Probabilistic evaluation | Pending complete validation |
-| Incremental LLM reporting | Pending |
+| Incremental LLM reporting | Periodic and manual execution implemented; verified Spark feedback statistics pending |
 | Dashboard integration | Pending |
 | Full-dataset performance evaluation | Pending |
 
