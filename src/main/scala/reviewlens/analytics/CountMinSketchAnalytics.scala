@@ -1,17 +1,19 @@
 
 package reviewlens.analytics
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.{avg, count, lit, max}
+import java.io.ByteArrayInputStream
+
+import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.functions._
+import org.apache.spark.sql.types._
 import org.apache.spark.util.sketch.CountMinSketch
-import reviewlens.streaming.ReviewSchema
 
 object CountMinSketchAnalytics {
 
   def main(args: Array[String]): Unit = {
 
     val spark = SparkSession.builder()
-      .appName("ReviewLens-CountMinSketch-Analytics")
+      .appName("ReviewLens-CountMinSketch-Feedback-Analytics")
       .master("local[*]")
       .getOrCreate()
 
@@ -19,119 +21,197 @@ object CountMinSketchAnalytics {
 
     try {
 
-      val inputPath = sys.env.getOrElse(
-        "SPARKSQL_INPUT_PATH",
-        "data/processed/reviews_selected.jsonl"
-      )
-
       val outputPath = sys.env.getOrElse(
         "CMS_OUTPUT_PATH",
-        "data/analytics/cms_results"
+        "data/analytics/cms_feedback_results"
       )
 
-      val reviewsDF = spark.read
-        .schema(ReviewSchema.schema)
-        .json(inputPath)
+      val feedbackDF =
+        FeedbackAnalyticsSupport.normalizedFeedback(
+          FeedbackAnalyticsSupport.readFeedback(spark)
+        )
 
-      // Exact product review counts using parent_asin
-      val exactCounts = reviewsDF
-        .filter("parent_asin IS NOT NULL")
-        .groupBy("parent_asin")
-        .count()
-        .withColumnRenamed("count", "exact_review_count")
+      // Keep only feature-specific feedback
+      val featureFeedback =
+        FeedbackAnalyticsSupport
+          .featureFeedback(feedbackDF)
+          .withColumn(
+            "cms_key",
+            concat_ws(
+              "\u001f",
+              col("parent_asin"),
+              col("feature_normalized"),
+              col("sentiment_normalized")
+            )
+          )
 
-      // Create Count-Min Sketch
-      val cms = CountMinSketch.create(0.001, 0.99, 42)
+      // Exact frequency per product + feature + sentiment
+      val exactCounts = featureFeedback
+        .groupBy(
+          "parent_asin",
+          "feature_normalized",
+          "sentiment_normalized",
+          "cms_key"
+        )
+        .agg(
+          count("feedback_id")
+            .alias("exact_feedback_count")
+        )
 
-      // Add each review's product identifier to the sketch
-      reviewsDF
-        .select("parent_asin")
-        .collect()
-        .foreach { row =>
-          val parentAsin = row.getString(0)
+      // Build CMS distributedly using Spark's aggregate function
+      val sketchBytes = featureFeedback
+        .agg(
+          count_min_sketch(
+            col("cms_key"),
+            lit(0.001),
+            lit(0.99),
+            lit(42)
+          ).alias("cms_bytes")
+        )
+        .head()
+        .getAs[Array[Byte]]("cms_bytes")
 
-          if (parentAsin != null) {
-            cms.addString(parentAsin)
+      // Broadcast only the compact serialized sketch
+      val broadcastSketch =
+        spark.sparkContext.broadcast(sketchBytes)
+
+      val resultSchema = StructType(
+        Seq(
+          StructField(
+            "parent_asin",
+            StringType,
+            nullable = false
+          ),
+          StructField(
+            "feature_normalized",
+            StringType,
+            nullable = false
+          ),
+          StructField(
+            "sentiment",
+            StringType,
+            nullable = false
+          ),
+          StructField(
+            "exact_feedback_count",
+            LongType,
+            nullable = false
+          ),
+          StructField(
+            "cms_estimated_count",
+            LongType,
+            nullable = false
+          ),
+          StructField(
+            "signed_error",
+            LongType,
+            nullable = false
+          ),
+          StructField(
+            "absolute_error",
+            LongType,
+            nullable = false
+          ),
+          StructField(
+            "relative_error",
+            DoubleType,
+            nullable = false
+          )
+        )
+      )
+
+      // Estimate each group from the same CMS
+      val resultsRDD = exactCounts
+        .select(
+          "parent_asin",
+          "feature_normalized",
+          "sentiment_normalized",
+          "exact_feedback_count",
+          "cms_key"
+        )
+        .rdd
+        .mapPartitions { rows =>
+
+          val sketch = CountMinSketch.readFrom(
+            new ByteArrayInputStream(
+              broadcastSketch.value
+            )
+          )
+
+          rows.map { row =>
+
+            val product = row.getString(0)
+            val feature = row.getString(1)
+            val sentiment = row.getString(2)
+            val exact = row.getLong(3)
+            val key = row.getString(4)
+
+            val estimated = sketch.estimateCount(key)
+
+            val signedError = estimated - exact
+            val absoluteError = math.abs(signedError)
+
+            val relativeError =
+              if (exact == 0L) {
+                0.0
+              } else {
+                absoluteError.toDouble / exact.toDouble
+              }
+
+            Row(
+              product,
+              feature,
+              sentiment,
+              exact,
+              estimated,
+              signedError,
+              absoluteError,
+              relativeError
+            )
           }
         }
 
-      // Estimate review frequency for each product
-      val products = exactCounts.collect()
-
-      val cmsResults = products.map { row =>
-
-        val parentAsin = row.getString(0)
-        val exactCount = row.getLong(1)
-
-        val estimatedCount = cms
-          .estimateCount(parentAsin)
-          .toLong
-
-        val signedError = estimatedCount - exactCount
-
-        val absoluteError = math.abs(signedError)
-
-        val relativeError =
-          if (exactCount == 0) 0.0
-          else absoluteError.toDouble / exactCount
-
-        (
-          parentAsin,
-          exactCount,
-          estimatedCount,
-          signedError,
-          absoluteError,
-          relativeError
+      val cmsResultsDF =
+        spark.createDataFrame(
+          resultsRDD,
+          resultSchema
         )
-      }
 
-      import spark.implicits._
-
-      val cmsResultsDF = cmsResults.toSeq.toDF(
-        "parent_asin",
-        "exact_review_count",
-        "cms_estimated_count",
-        "signed_error",
-        "absolute_error",
-        "relative_error"
-      )
-
-      // Display CMS Results
-      println("===== Count-Min Sketch Results =====")
-
-      cmsResultsDF
-        .orderBy($"exact_review_count".desc)
-        .show(20, truncate = false)
-
-      // CMS Evaluation Metrics
+      // Evaluation metrics
       val evaluationDF = cmsResultsDF.agg(
         avg("absolute_error").alias("MAE"),
         avg("relative_error").alias("MRE"),
-        max("absolute_error").alias("Max_Absolute_Error"),
-        count(lit(1)).alias("Products_Evaluated")
+        max("absolute_error")
+          .alias("Max_Absolute_Error"),
+        count(lit(1))
+          .alias("Product_Feature_Sentiment_Groups_Evaluated")
       )
 
-      println("===== CMS Evaluation Metrics =====")
+      println(
+        "===== Count-Min Sketch Feedback Frequency Results ====="
+      )
 
+      cmsResultsDF
+        .orderBy(col("exact_feedback_count").desc)
+        .show(30, truncate = false)
+
+      println("===== CMS Evaluation Metrics =====")
       evaluationDF.show(truncate = false)
 
-      // Save CMS Results
+      // Save results
       cmsResultsDF.write
         .mode("overwrite")
         .option("header", "true")
         .csv(outputPath)
 
-      println(s"CMS results saved to: $outputPath")
-
-      // Save Evaluation Metrics
-      val evaluationPath = s"$outputPath/evaluation_metrics"
-
       evaluationDF.write
         .mode("overwrite")
         .option("header", "true")
-        .csv(evaluationPath)
+        .csv(s"$outputPath/evaluation_metrics")
 
-      println(s"CMS evaluation metrics saved to: $evaluationPath")
+      println(
+        s"CMS feedback analytics saved to: $outputPath"
+      )
 
     } finally {
       spark.stop()

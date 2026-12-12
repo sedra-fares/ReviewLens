@@ -2,14 +2,14 @@
 package reviewlens.analytics
 
 import org.apache.spark.sql.SparkSession
-import reviewlens.streaming.ReviewSchema
+import org.apache.spark.sql.functions._
 
 object SparkSQLAnalytics {
 
   def main(args: Array[String]): Unit = {
 
     val spark = SparkSession.builder()
-      .appName("ReviewLens-SparkSQL-Analytics")
+      .appName("ReviewLens-SparkSQL-Feedback-Analytics")
       .master("local[*]")
       .getOrCreate()
 
@@ -17,69 +17,140 @@ object SparkSQLAnalytics {
 
     try {
 
-      val inputPath = sys.env.getOrElse(
-        "SPARKSQL_INPUT_PATH",
-        "data/processed/reviews_selected.jsonl"
-      )
-
       val outputPath = sys.env.getOrElse(
         "SPARKSQL_OUTPUT_PATH",
-        "data/analytics/spark_sql_results"
+        "data/analytics/spark_sql_feedback_results"
       )
 
-      // Read selected and validated reviews
-      val reviewsDF = spark.read
-        .schema(ReviewSchema.schema)
-        .json(inputPath)
+      val feedbackDF =
+        FeedbackAnalyticsSupport.normalizedFeedback(
+          FeedbackAnalyticsSupport.readFeedback(spark)
+        ).cache()
 
-      reviewsDF.createOrReplaceTempView("reviews")
+      feedbackDF.createOrReplaceTempView("feedback")
 
-      // Exact product-level analytics using parent_asin
-      val productAnalytics = spark.sql(
+      // Total feedback count and distinct users/reviews
+      val totalFeedback = spark.sql(
         """
           SELECT
-            parent_asin,
-            COUNT(review_id) AS exact_review_count,
-            COUNT(DISTINCT user_id) AS exact_distinct_reviewers,
-            ROUND(AVG(rating), 2) AS average_rating
-          FROM reviews
-          GROUP BY parent_asin
-          ORDER BY exact_review_count DESC
+            COUNT(feedback_id) AS total_feedback_count,
+            COUNT(DISTINCT review_id) AS reviews_with_feedback,
+            COUNT(DISTINCT user_id) AS distinct_users
+          FROM feedback
         """
       )
 
-      // Exact rating distribution
-      val ratingDistribution = spark.sql(
+      // Overall sentiment distribution
+      val overallSentiment = spark.sql(
         """
           SELECT
-            rating,
-            COUNT(*) AS exact_rating_count
-          FROM reviews
-          GROUP BY rating
-          ORDER BY rating
+            sentiment_normalized AS sentiment,
+            COUNT(feedback_id) AS feedback_count
+          FROM feedback
+          GROUP BY sentiment_normalized
+          ORDER BY feedback_count DESC
         """
       )
 
-      // Display results
-      println("===== Exact Product Analytics =====")
-      productAnalytics.show(20, truncate = false)
+      // Feature-specific feedback:
+      // product + normalized feature + sentiment
+      val featureSentimentByProduct =
+        FeedbackAnalyticsSupport
+          .featureFeedback(feedbackDF)
+          .groupBy(
+            "parent_asin",
+            "feature_normalized",
+            "sentiment_normalized"
+          )
+          .agg(
+            count("feedback_id").alias("feedback_count")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
+          )
+          .orderBy(col("feedback_count").desc)
 
-      println("===== Exact Rating Distribution =====")
-      ratingDistribution.show(truncate = false)
+      // General feedback:
+      // product + sentiment
+      val generalSentimentByProduct =
+        FeedbackAnalyticsSupport
+          .generalFeedback(feedbackDF)
+          .groupBy(
+            "parent_asin",
+            "sentiment_normalized"
+          )
+          .agg(
+            count("feedback_id").alias("feedback_count")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
+          )
+          .orderBy(col("feedback_count").desc)
 
-      // Save product analytics
-      productAnalytics.write
+      // Feedback type counts
+      val feedbackTypeCounts = feedbackDF
+        .groupBy("feedback_type_normalized")
+        .agg(
+          count("feedback_id").alias("feedback_count")
+        )
+        .withColumnRenamed(
+          "feedback_type_normalized",
+          "feedback_type"
+        )
+        .orderBy(col("feedback_count").desc)
+
+      println("===== Total Feedback Summary =====")
+      totalFeedback.show(truncate = false)
+
+      println("===== Overall Sentiment Distribution =====")
+      overallSentiment.show(truncate = false)
+
+      println(
+        "===== Feature Feedback: Product x Feature x Sentiment ====="
+      )
+      featureSentimentByProduct.show(30, truncate = false)
+
+      println(
+        "===== General Feedback: Product x Sentiment ====="
+      )
+      generalSentimentByProduct.show(30, truncate = false)
+
+      println("===== Feedback Type Counts =====")
+      feedbackTypeCounts.show(truncate = false)
+
+      // Save outputs
+      totalFeedback.write
         .mode("overwrite")
         .option("header", "true")
-        .csv(s"$outputPath/product_analytics")
+        .csv(s"$outputPath/total_feedback")
 
-      // Save rating distribution
-      ratingDistribution.write
+      overallSentiment.write
         .mode("overwrite")
         .option("header", "true")
-        .csv(s"$outputPath/rating_distribution")
+        .csv(s"$outputPath/overall_sentiment")
 
-      println(s"Analytics results saved to: $outputPath")
+      featureSentimentByProduct.write
+        .mode("overwrite")
+        .option("header", "true")
+        .csv(s"$outputPath/feature_sentiment_by_product")
+
+      generalSentimentByProduct.write
+        .mode("overwrite")
+        .option("header", "true")
+        .csv(s"$outputPath/general_sentiment_by_product")
+
+      feedbackTypeCounts.write
+        .mode("overwrite")
+        .option("header", "true")
+        .csv(s"$outputPath/feedback_type_counts")
+
+      println(
+        s"Spark SQL feedback analytics saved to: $outputPath"
+      )
+
+      feedbackDF.unpersist()
 
     } finally {
       spark.stop()
