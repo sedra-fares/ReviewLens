@@ -11,11 +11,13 @@ import reviewlens.llm.LlmModels._
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters._
-import scala.util.{Try, Using}
+import scala.util.Using
 import scala.util.control.NonFatal
 
 private[llm] object SparkCsvStatistics {
-  def fromEnvironment(client: MongoClient, env: Map[String, String])(implicit ec: ExecutionContext): ScopedStatisticsProvider = {
+  final class StartupFailure(message: String) extends IllegalStateException(message)
+
+  def fromEnvironment(client: MongoClient, env: Map[String, String])(implicit ec: ExecutionContext): Future[ScopedStatisticsProvider] = {
     require(FeedbackSnapshot.database(env) == "reviewlens", "Reporting requires MONGODB_DATABASE=reviewlens")
     val feedback = client.getDatabase("reviewlens").getCollection(FeedbackSnapshot.collection(env))
       .withReadPreference(com.mongodb.ReadPreference.primary()).withReadConcern(com.mongodb.ReadConcern.MAJORITY)
@@ -23,27 +25,31 @@ private[llm] object SparkCsvStatistics {
       () => FeedbackSnapshot.fingerprint(client, env), (scope, ids) => {
         val filter = Filters.and(FeedbackRepository.unprocessedFilter(scope, ids),
           Filters.in("sentiment", "positive", "negative", "neutral"))
-        feedback.find(filter).projection(Projections.include("feedback_id")).limit(ids.size)
+        feedback.find(filter).projection(Projections.fields(Projections.include("feedback_id"), Projections.excludeId())).limit(ids.size)
           .maxTime(10, TimeUnit.SECONDS).toFuture().map(rows => rows.map(_.getString("feedback_id")).toSet == ids)
       })
   }
 
   def load(root: Path, fingerprint: () => Future[String],
-           contains: (ReportScope, Set[String]) => Future[Boolean])(implicit ec: ExecutionContext): ScopedStatisticsProvider =
-    new ScopedStatisticsProvider {
-      // Load a completed export once per job. Recheck its source before each report.
-      private lazy val snapshot = Try(blocking(read(root))).toOption
-
-      override def verified(scope: ReportScope, cutoff: Instant, ids: Set[String]): Future[Option[ReportStatistics]] =
-        snapshot.flatMap { case (expected, counts) => counts.get(scope).map(expected -> _) } match {
-          case Some((expected, counts)) if ids.nonEmpty =>
-            Future.unit.flatMap(_ => contains(scope, ids)).flatMap {
-              case true => fingerprint().map(actual => Option.when(actual == expected)(counts))
-              case false => Future.successful(None)
+           contains: (ReportScope, Set[String]) => Future[Boolean])(implicit ec: ExecutionContext): Future[ScopedStatisticsProvider] =
+    Future(blocking(read(root))).recoverWith {
+      case NonFatal(_) => Future.failed(new StartupFailure("Spark CSV export is missing, incomplete, or invalid. Rerun Spark SQL."))
+    }.flatMap { case (expected, counts) =>
+      Future.unit.flatMap(_ => fingerprint()).recoverWith {
+        case NonFatal(_) => Future.failed(new StartupFailure("Could not verify the Spark export against MongoDB."))
+      }.map { actual =>
+        if (actual != expected) throw new StartupFailure("Spark CSV export is stale. Rerun Spark SQL before reporting.")
+        // The historical workflow keeps writers stopped. Reuse these immutable counts for this job.
+        new ScopedStatisticsProvider {
+          override def verified(scope: ReportScope, cutoff: Instant, ids: Set[String]): Future[Option[ReportStatistics]] =
+            counts.get(scope) match {
+              case Some(stats) if ids.nonEmpty && ids.size <= FeedbackRepository.MaxEvidence && !ids.exists(_.isBlank) =>
+                Future.unit.flatMap(_ => contains(scope, ids)).map(Option.when(_)(stats))
+                  .recover { case NonFatal(_) => None }
+              case _ => Future.successful(None)
             }
-              .recover { case NonFatal(_) => None }
-          case _ => Future.successful(None)
         }
+      }
     }
 
   private def read(root: Path): (String, Map[ReportScope, ReportStatistics]) = {

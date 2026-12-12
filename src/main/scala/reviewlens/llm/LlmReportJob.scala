@@ -7,7 +7,7 @@ import reviewlens.llm.ReportGenerator._
 import reviewlens.llm.ReportRepository.StoredReport
 import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration._
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -67,7 +67,9 @@ object LlmReportJob {
     val clock = Clock.systemUTC()
     val limits = new RequestLimits(config, clock)
     try Using.resource(MongoClient(uri)) { mongo =>
-      val statistics = SparkCsvStatistics.fromEnvironment(mongo, sys.env)
+      val started = System.nanoTime()
+      val statistics = Await.result(SparkCsvStatistics.fromEnvironment(mongo, sys.env), 90.seconds)
+      println(f"Verified Spark CSV statistics at startup in ${(System.nanoTime() - started) / 1e9}%.3f s")
       val feedback = FeedbackRepository.fromEnvironment(mongo)
       val reports = ReportRepository(mongo)
       Await.result(reports.initialize(), Duration.Inf)
@@ -80,6 +82,7 @@ object LlmReportJob {
         if (!once) Thread.sleep(config.intervalSeconds.toLong * 1000)
       } while (!once)
     } catch {
+      case error: SparkCsvStatistics.StartupFailure => throw error
       case NonFatal(error) => throw new IllegalStateException(s"Reporting stopped (${error.getClass.getSimpleName})")
     }
   }
