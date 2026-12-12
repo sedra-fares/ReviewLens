@@ -3,14 +3,13 @@ package reviewlens.analytics
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions._
-import reviewlens.streaming.ReviewSchema
 
 object HLLAnalytics {
 
   def main(args: Array[String]): Unit = {
 
     val spark = SparkSession.builder()
-      .appName("ReviewLens-HLL-Analytics")
+      .appName("ReviewLens-HLL-Feedback-Analytics")
       .master("local[*]")
       .getOrCreate()
 
@@ -18,90 +17,189 @@ object HLLAnalytics {
 
     try {
 
-      val inputPath = sys.env.getOrElse(
-        "SPARKSQL_INPUT_PATH",
-        "data/processed/reviews_selected.jsonl"
-      )
-
       val outputPath = sys.env.getOrElse(
         "HLL_OUTPUT_PATH",
-        "data/analytics/hll_results"
+        "data/analytics/hll_feedback_results"
       )
 
-      val reviewsDF = spark.read
-        .schema(ReviewSchema.schema)
-        .json(inputPath)
-
-      // Exact and approximate distinct reviewers per product
-      val hllResultsDF = reviewsDF
-        .filter("parent_asin IS NOT NULL AND user_id IS NOT NULL")
-        .groupBy("parent_asin")
-        .agg(
-          countDistinct("user_id")
-            .alias("exact_distinct_reviewers"),
-
-          approx_count_distinct("user_id", 0.05)
-            .alias("hll_estimated_reviewers")
-        )
-
-      // Calculate evaluation errors
-      val resultsWithErrorsDF = hllResultsDF
-        .withColumn(
-          "signed_error",
-          col("hll_estimated_reviewers") -
-            col("exact_distinct_reviewers")
-        )
-        .withColumn(
-          "absolute_error",
-          abs(col("signed_error"))
-        )
-        .withColumn(
-          "relative_error",
-          when(
-            col("exact_distinct_reviewers") === 0,
-            lit(0.0)
-          ).otherwise(
-            col("absolute_error").cast("double") /
-              col("exact_distinct_reviewers")
+      val feedbackDF =
+        FeedbackAnalyticsSupport
+          .normalizedFeedback(
+            FeedbackAnalyticsSupport.readFeedback(spark)
           )
+          .filter(
+            col("user_id").isNotNull &&
+              trim(col("user_id")) =!= ""
+          )
+
+      // Feature-specific feedback
+      val featureFeedback =
+        FeedbackAnalyticsSupport.featureFeedback(
+          feedbackDF
         )
 
-      // Display HLL Results
-      println("===== HyperLogLog Results =====")
+      val featureHllResults =
+        featureFeedback
+          .groupBy(
+            "parent_asin",
+            "feature_normalized",
+            "sentiment_normalized"
+          )
+          .agg(
+            countDistinct("user_id")
+              .alias("exact_distinct_users"),
 
-      resultsWithErrorsDF
-        .orderBy(col("exact_distinct_reviewers").desc)
-        .show(20, truncate = false)
+            approx_count_distinct(
+              "user_id",
+              0.05
+            ).alias("hll_estimated_users")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
+          )
+          .withColumn(
+            "signed_error",
+            col("hll_estimated_users") -
+              col("exact_distinct_users")
+          )
+          .withColumn(
+            "absolute_error",
+            abs(col("signed_error"))
+          )
+          .withColumn(
+            "relative_error",
+            when(
+              col("exact_distinct_users") === 0,
+              lit(0.0)
+            ).otherwise(
+              col("absolute_error").cast("double") /
+                col("exact_distinct_users")
+            )
+          )
 
-      // HLL Evaluation Metrics
-      val evaluationDF = resultsWithErrorsDF.agg(
-        avg("absolute_error").alias("MAE"),
-        avg("relative_error").alias("MRE"),
-        max("absolute_error").alias("Max_Absolute_Error"),
-        count(lit(1)).alias("Products_Evaluated")
+      // General feedback
+      val generalFeedback =
+        FeedbackAnalyticsSupport.generalFeedback(
+          feedbackDF
+        )
+
+      val generalHllResults =
+        generalFeedback
+          .groupBy(
+            "parent_asin",
+            "sentiment_normalized"
+          )
+          .agg(
+            countDistinct("user_id")
+              .alias("exact_distinct_users"),
+
+            approx_count_distinct(
+              "user_id",
+              0.05
+            ).alias("hll_estimated_users")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
+          )
+          .withColumn(
+            "signed_error",
+            col("hll_estimated_users") -
+              col("exact_distinct_users")
+          )
+          .withColumn(
+            "absolute_error",
+            abs(col("signed_error"))
+          )
+          .withColumn(
+            "relative_error",
+            when(
+              col("exact_distinct_users") === 0,
+              lit(0.0)
+            ).otherwise(
+              col("absolute_error").cast("double") /
+                col("exact_distinct_users")
+            )
+          )
+
+      // Feature feedback evaluation
+      val featureEvaluation =
+        featureHllResults.agg(
+          avg("absolute_error").alias("MAE"),
+          avg("relative_error").alias("MRE"),
+          max("absolute_error")
+            .alias("Max_Absolute_Error"),
+          count(lit(1))
+            .alias(
+              "Product_Feature_Sentiment_Groups_Evaluated"
+            )
+        )
+
+      // General feedback evaluation
+      val generalEvaluation =
+        generalHllResults.agg(
+          avg("absolute_error").alias("MAE"),
+          avg("relative_error").alias("MRE"),
+          max("absolute_error")
+            .alias("Max_Absolute_Error"),
+          count(lit(1))
+            .alias(
+              "Product_Sentiment_Groups_Evaluated"
+            )
+        )
+
+      println(
+        "===== HLL: Feature Feedback Distinct Users ====="
       )
 
-      println("===== HLL Evaluation Metrics =====")
+      featureHllResults
+        .orderBy(col("exact_distinct_users").desc)
+        .show(30, truncate = false)
 
-      evaluationDF.show(truncate = false)
+      println(
+        "===== HLL: General Feedback Distinct Users ====="
+      )
 
-      // Save HLL Results
-      resultsWithErrorsDF.write
+      generalHllResults
+        .orderBy(col("exact_distinct_users").desc)
+        .show(30, truncate = false)
+
+      println("===== HLL Feature Evaluation =====")
+      featureEvaluation.show(truncate = false)
+
+      println("===== HLL General Evaluation =====")
+      generalEvaluation.show(truncate = false)
+
+      // Save feature results
+      featureHllResults.write
         .mode("overwrite")
         .option("header", "true")
-        .csv(outputPath)
+        .csv(s"$outputPath/feature_feedback")
 
-      println(s"HLL results saved to: $outputPath")
-
-      // Save Evaluation Metrics
-      val evaluationPath = s"$outputPath/evaluation_metrics"
-
-      evaluationDF.write
+      featureEvaluation.write
         .mode("overwrite")
         .option("header", "true")
-        .csv(evaluationPath)
+        .csv(
+          s"$outputPath/feature_feedback/evaluation_metrics"
+        )
 
-      println(s"HLL evaluation metrics saved to: $evaluationPath")
+      // Save general results
+      generalHllResults.write
+        .mode("overwrite")
+        .option("header", "true")
+        .csv(s"$outputPath/general_feedback")
+
+      generalEvaluation.write
+        .mode("overwrite")
+        .option("header", "true")
+        .csv(
+          s"$outputPath/general_feedback/evaluation_metrics"
+        )
+
+      println(
+        s"HLL feedback analytics saved to: $outputPath"
+      )
 
     } finally {
       spark.stop()
