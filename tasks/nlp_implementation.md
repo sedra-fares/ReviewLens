@@ -42,7 +42,9 @@ The pipeline produces one internal envelope per accepted review. The local JSON 
 
 The nested original review requires strings `review_id`, `asin`, `parent_asin`, `user_id`, `title`, and `text`; integer `rating`; 64-bit integer `timestamp`; date-time string `review_datetime`; 64-bit integer or null `helpful_vote`; and boolean `verified_purchase`. The original review also includes the catalog's nonempty `brand` and `product_type`. Both fields are copied into each feedback record. Review timestamps and feedback event timestamps use Spark's UTC session.
 
-Each envelope includes original accepted review fields, cleaned text, stage statuses, a truncation flag and classified records. Feature records preserve raw feature text, normalized feature, literal opinion evidence, model ID and revision, and UTF-16 half-open offsets into cleaned text. The default alias dictionary maps battery life and phone battery to battery, and display to screen. An external TSV can replace the dictionary.
+Each envelope includes original accepted review fields, cleaned text, stage statuses, a truncation flag and classified records. Feature records preserve raw feature text, normalized feature, literal opinion evidence, model ID and revision, and UTF-16 half-open offsets into cleaned text. Feature names are lowercased with locale-independent rules and whitespace is collapsed before one exact alias lookup. The [bundled UTF-8 TSV](../src/main/resources/reviewlens/nlp/feature_aliases.tsv) supplies 42 aliases, including `battery life → battery`, `phone battery → battery` and `display → screen`. An unknown name uses its lowercased, whitespace-normalized form. The original extracted feature and evidence are preserved. General fallback records have no feature fields.
+
+An external UTF-8 TSV replaces the bundled dictionary when `REVIEWLENS_FEATURE_ALIASES` is set. To add to the defaults, start with a copy of the bundled file. Use one alias and canonical name per line, separated by one tab, with no header. Blank lines and lines beginning with `#` are allowed. Both columns use the same case and whitespace rules as inference. Startup rejects invalid rows, conflicting normalized keys, and targets that are themselves alias keys, including self-mappings. The running process loads the map from its startup configuration. The new defaults apply to feedback processed with this version. Previously stored keys can remain mixed until a separate migration is planned.
 
 Feature feedback IDs derive from review ID, parent ASIN, both source spans and polarity. General feedback IDs derive from review ID and general scope. The local JSON sink writes all inference chunks as Spark JSON with explicit nulls into one staging directory. It atomically publishes the batch directory after the last chunk. A retry skips a committed directory only for the matching checkpoint and Kafka source. Keep one active writer per output root and a separate checkpoint for each topic or configuration.
 
@@ -121,7 +123,7 @@ Copy the models from the team's approved private archive, checking the stored ha
 | `REVIEWLENS_KAFKA_BOOTSTRAP` / `REVIEWLENS_KAFKA_START` | Uses `KAFKA_BOOTSTRAP_SERVERS` unless overridden, then falls back to 127.0.0.1:9092. New checkpoints start at latest by default. |
 | `REVIEWLENS_NLP_OUTPUT` | `artifacts/live_nlp/<topic>` |
 | `REVIEWLENS_STREAM_SINK` | `mongodb` for integrated NLP and Atlas storage. Use `local-json` for local output. |
-| `REVIEWLENS_FEATURE_ALIASES` | Optional UTF-8 TSV of feature and alias |
+| `REVIEWLENS_FEATURE_ALIASES` | Optional path to a UTF-8 alias-to-canonical TSV that replaces the bundled dictionary |
 
 The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. Model revisions are listed above.
 

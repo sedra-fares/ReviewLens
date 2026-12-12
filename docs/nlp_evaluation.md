@@ -118,3 +118,12 @@ Three isolated runs kept the 300-review cohort, 32-review cap, models, T5 batch 
 | Atlas write total | 29.51 s | 35.31 s | 21.57 s |
 
 Each run stored 300 reviews and 361 feedback records with zero invalid records and zero observed inference or MongoDB write failures. **Retain the 1-second trigger.** It had the lowest latency, peak backlog, and drain time, and kept pace with the approximately 2.96 reviews/sec producer in the steady window. Five seconds reduced Atlas and validation work but increased latency. These comparisons use one run per setting, so Atlas timing differences may include run-to-run variation.
+
+
+## Feature alias evaluation
+
+The experiment inspected 23 stored feature opinions from 16 Electronics reviews across four products, all positive, and ran 27 synthetic consistency cases through the pinned T5 extractor. The broader local replay reused 500 results and added 1,500 reviews selected by review-ID hash within product and star-rating groups. The combined 2,000 reviews covered 50 products, 43 product types and 400 reviews per star rating. The replay produced 1,465 feature opinions, 811 raw names and 764 names after the existing case, whitespace and legacy alias rules.
+
+Reviewing the inventory with product types, opinions and selected source text produced a 43-mapping proposal covering 37 canonical groups. Applying that proposal offline changed 62 opinions (4.23%), reduced distinct feature names from 764 to 721, reduced singleton names from 585 to 540, and reduced distinct product–feature pairs from 1,105 to 1,076. The replay is balanced rather than traffic-weighted, uses the Electronics category only, and was used to propose and evaluate the aliases. These are grouping counts without human-validated equivalence labels or a held-out accuracy estimate. Name normalization cannot correct misattributed opinions, omissions, or ambiguous feature granularity.
+
+The [production TSV](../src/main/resources/reviewlens/nlp/feature_aliases.tsv) retains 39 proposed mappings plus the three legacy aliases. The production review excluded `shock prevention → shock proofing` (mitigation versus proofing), `earcup → ear cups` (a comparison-model mention and possible part-versus-set distinction), `remote control → remote` (control capability versus handheld device), and `ssid network name → network name` (wireless identifier versus a less specific name). The counts above describe the original proposal. No historical feedback was backfilled.
