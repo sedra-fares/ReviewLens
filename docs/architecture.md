@@ -559,7 +559,7 @@ The standalone Scala job polls MongoDB independently of Spark streaming, event-t
 
 For an eligible scope, the job reads previous report and issue context, asks the statistics provider for exact counts at a matching cutoff, generates a scoped report, validates references and commits the version and issue updates together. MongoDB retains the submitted feedback IDs. Failed requests and trimmed evidence remain pending. A manual one-pass mode can include singletons.
 
-**Integration status.** Discovery, execution and transactional persistence are implemented. Production generation waits for Spark to expose verified full-scope feedback sentiment counts and cutoff alignment. Commands, demonstration defaults, limits and restart behavior are in the [reporting guide](llm_reporting.md#standalone-reporting-job).
+**Integration status.** Discovery, execution and transactional persistence are implemented. Production generation consumes exact Spark CSV feedback sentiment counts after historical ingestion finishes. A source fingerprint binds the completed export to the stable collection and is checked before report generation. Commands, demonstration defaults, limits and restart behavior are in the [reporting guide](llm_reporting.md#standalone-reporting-job).
 
 Each report version records `new_issue_ids` atomically with its issue inserts. The dashboard resolves those IDs from the latest report for the selected product and normalized feature. General product feedback uses a null feature. Empty arrays display no new issues and MongoDB retains historical issue records.
 
@@ -1050,11 +1050,11 @@ All clean runs passed aggregate count, uniqueness and rating consistency checks.
 | Watermarking | Implemented and tested |
 | Window persistence | Implemented and tested |
 | Event-time component performance evaluation | Completed |
-| Spark SQL analytics | Implementation available; integration pending |
+| Spark SQL analytics | Exact feedback CSV exports wired to reporting |
 | Count-Min Sketch | Implementation available; integration pending |
 | HyperLogLog | Implementation available; integration pending |
 | Probabilistic evaluation | Pending complete validation |
-| Incremental LLM reporting | Periodic and manual execution implemented; verified Spark feedback statistics pending |
+| Incremental LLM reporting | Periodic and manual execution use verified Spark CSV exports |
 | Dashboard integration | Pending |
 | Full-dataset performance evaluation | Pending |
 

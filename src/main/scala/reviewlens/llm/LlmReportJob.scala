@@ -27,7 +27,7 @@ object LlmReportJob {
       number("LLM_MAX_REQUESTS_PER_MINUTE", 2), number("LLM_MAX_REQUESTS_PER_DAY", 24))
   }
 
-  // Keep report generation disabled until Spark supplies a verified scoped snapshot.
+  // Used when tests exercise an unavailable snapshot.
   private[llm] val unavailable: ScopedStatisticsProvider = (_, _, _) => Future.successful(None)
 
   /** Only the sequential job uses this gate. Charge immediately before each actual HTTP attempt. */
@@ -67,13 +67,14 @@ object LlmReportJob {
     val clock = Clock.systemUTC()
     val limits = new RequestLimits(config, clock)
     try Using.resource(MongoClient(uri)) { mongo =>
+      val statistics = SparkCsvStatistics.fromEnvironment(mongo, sys.env)
       val feedback = FeedbackRepository.fromEnvironment(mongo)
       val reports = ReportRepository(mongo)
       Await.result(reports.initialize(), Duration.Inf)
       val generator = new ReportGenerator(feedback.fetch, feedback.fetchUnprocessed,
         (messages, name, schema, tokens) => limits.call(llm.complete(messages, name, schema, tokens)), llm.model, ReportGenerator.requestBudget(sys.env))
-      val job = new LlmReportJob(feedback, reports, generator, unavailable, config, limits, clock)
-      println("Reporting started; verified Spark statistics unavailable")
+      val job = new LlmReportJob(feedback, reports, generator, statistics, config, limits, clock)
+      println("Reporting started with Spark CSV statistics")
       do {
         job.runOnce(small)
         if (!once) Thread.sleep(config.intervalSeconds.toLong * 1000)

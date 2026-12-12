@@ -15,15 +15,8 @@ object FeedbackAnalyticsSupport {
       )
     )
 
-    val database = sys.env.getOrElse(
-      "MONGODB_DATABASE",
-      "reviewlens"
-    )
-
-    val collection = sys.env.getOrElse(
-      "MONGODB_FEEDBACK_COLLECTION",
-      "feedback"
-    )
+    val database = FeedbackSnapshot.database(sys.env)
+    val collection = FeedbackSnapshot.collection(sys.env)
 
     spark.read
       .format("mongodb")

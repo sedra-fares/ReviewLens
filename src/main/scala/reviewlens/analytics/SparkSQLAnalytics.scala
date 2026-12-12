@@ -2,6 +2,11 @@
 package reviewlens.analytics
 
 import org.apache.spark.sql.SparkSession
+import java.nio.file.{Files, Path, StandardCopyOption}
+import org.mongodb.scala.MongoClient
+import scala.concurrent.{Await, ExecutionContext}
+import scala.concurrent.duration._
+import scala.util.Using
 import org.apache.spark.sql.functions._
 
 object SparkSQLAnalytics {
@@ -15,13 +20,17 @@ object SparkSQLAnalytics {
 
     spark.sparkContext.setLogLevel("WARN")
 
-    try {
+    implicit val ec: ExecutionContext = ExecutionContext.global
+    try Using.resource(MongoClient(sys.env("MONGODB_URI"))) { mongo =>
 
       val outputPath = sys.env.getOrElse(
         "SPARKSQL_OUTPUT_PATH",
-        "data/analytics/spark_sql_feedback_results"
+        FeedbackSnapshot.DefaultOutput
       )
 
+      val manifest = Path.of(outputPath).resolve(FeedbackSnapshot.Manifest)
+      Files.deleteIfExists(manifest)
+      val before = Await.result(FeedbackSnapshot.fingerprint(mongo, sys.env), 90.seconds)
       val feedbackDF =
         FeedbackAnalyticsSupport.normalizedFeedback(
           FeedbackAnalyticsSupport.readFeedback(spark)
@@ -55,37 +64,31 @@ object SparkSQLAnalytics {
       // Feature-specific feedback:
       // product + normalized feature + sentiment
       val featureSentimentByProduct =
-        FeedbackAnalyticsSupport
-          .featureFeedback(feedbackDF)
+        feedbackDF
+          .filter(col("feedback_type") === "feature" && col("feedback_id").rlike("\\S") &&
+            col("parent_asin").rlike("\\S") && col("feature_normalized").rlike("\\S"))
           .groupBy(
             "parent_asin",
             "feature_normalized",
-            "sentiment_normalized"
+            "sentiment"
           )
           .agg(
             count("feedback_id").alias("feedback_count")
-          )
-          .withColumnRenamed(
-            "sentiment_normalized",
-            "sentiment"
           )
           .orderBy(col("feedback_count").desc)
 
       // General feedback:
       // product + sentiment
       val generalSentimentByProduct =
-        FeedbackAnalyticsSupport
-          .generalFeedback(feedbackDF)
+        feedbackDF
+          .filter(col("feedback_type") === "general" && col("feedback_id").rlike("\\S") &&
+            col("parent_asin").rlike("\\S"))
           .groupBy(
             "parent_asin",
-            "sentiment_normalized"
+            "sentiment"
           )
           .agg(
             count("feedback_id").alias("feedback_count")
-          )
-          .withColumnRenamed(
-            "sentiment_normalized",
-            "sentiment"
           )
           .orderBy(col("feedback_count").desc)
 
@@ -150,6 +153,13 @@ object SparkSQLAnalytics {
         s"Spark SQL feedback analytics saved to: $outputPath"
       )
 
+      val after = Await.result(FeedbackSnapshot.fingerprint(mongo, sys.env), 90.seconds)
+      require(before == after, "Feedback changed during Spark SQL export")
+      val staged = Files.createTempFile(manifest.getParent, ".feedback-snapshot-", ".tmp")
+      try {
+        Files.writeString(staged, before + "\n")
+        Files.move(staged, manifest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      } finally Files.deleteIfExists(staged)
       feedbackDF.unpersist()
 
     } finally {

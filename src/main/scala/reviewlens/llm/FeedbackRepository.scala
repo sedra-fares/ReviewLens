@@ -139,8 +139,7 @@ object FeedbackRepository {
       value.trim.toIntOption.filter(n => n >= 1 && n <= MaxEvidence).getOrElse(
         throw new IllegalArgumentException(s"LLM_MAX_EVIDENCE_RECORDS must be between 1 and $MaxEvidence"))
     }
-    val name = env.getOrElse("MONGODB_FEEDBACK_COLLECTION", "feedback").trim
-    require(name.nonEmpty, "MONGODB_FEEDBACK_COLLECTION must not be blank")
+    val name = reviewlens.analytics.FeedbackSnapshot.collection(env)
     new FeedbackRepository(client.getDatabase("reviewlens").getCollection(name), limit)
   }
 
