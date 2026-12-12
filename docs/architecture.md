@@ -1,7 +1,6 @@
-
 # ReviewLens — System Architecture
 
-**Version:** 2.1
+**Version:** 2.2
 **Status:** Core Components Implemented — End-to-End Integration in Progress
 
 ## 1. Project Overview
@@ -86,112 +85,61 @@ ReviewLens follows a hybrid architecture that combines offline batch preparation
 ### 3.1 Current Streaming Architecture
 
 ```text
-Amazon Reviews 2023
-        |
-        +---------------------------+
-        |                           |
- Product Metadata            Customer Reviews
-        |                           |
-        +-------------+-------------+
-                      |
-          Scala Spark Data Preparation
-                      |
-          +-----------+-----------+
-          |                       |
-    products.jsonl       reviews_selected.jsonl
-          |                       |
-          |                Python Kafka Producer
-          |                       |
-          |                     Kafka
-          |                       |
-          |                Spark Structured Streaming
-          |                       |
-          |                JSON Parsing and Validation
-          |                       |
-          +--------> Stream–Static Metadata Join
-                                  |
-                          Enriched Reviews
-                                  |
-              +-------------------+-------------------+
-              |                   |                   |
-           Console             MongoDB            Local NLP
-              |                   |                   |
-        Testing Output      Review Upserts       Text Preparation
-                                                      |
-                                               T5 AOS Extraction
-                                                      |
-                                              Conditional Amazon
-                                              DistilBERT Fallback
-                                                      |
-                                              Feature Normalization
-                                                      |
-                                              Structured Feedback
-                                                      |
-                                               Local JSON Output
+Amazon Reviews + Product Metadata
+             |
+      Scala Spark Preparation
+             |
+     +-------+----------------------+
+     |                              |
+products.jsonl             reviews_selected.jsonl
+     |                              |
+     |                       Python Producer
+     |                              |
+     |                            Kafka
+     |                              |
+     |               +--------------+--------------+
+     |               |                             |
+     |       KafkaStreamConsumer             EventTimeStream
+     |       Parsing + Validation           Parsing + Validation
+     +-----> Metadata Enrichment                   |
+                     |                      7-day Watermark
+          +----------+----------+                  |
+          |          |          |           90-day Tumbling Windows
+       Console    MongoDB    Local NLP             |
+                  Reviews    JSON Output     Rating Aggregations
+                                                   |
+                                          MongoDB review_windows
 ```
 
-The streaming consumer supports three independently selectable execution modes:
-
-- `console`: Displays enriched reviews for testing.
-- `mongodb`: Stores enriched reviews in MongoDB.
-- `local-json`: Performs NLP inference and publishes structured results locally.
-
-The combined consumer integrates metadata enrichment with all three execution modes.
-
-The MongoDB mode currently stores enriched reviews without running NLP. The local JSON mode performs NLP inference without writing feedback directly to MongoDB.
+The event-time consumer is an independent stateful Spark query with its own checkpoint. Both consumers can read the same Kafka topic independently. The main consumer modes shown reflect the baseline documented before the latest NLP integration; its final modes require confirmation against the merged code.
 
 ### 3.2 Target End-to-End Architecture
 
 ```text
-Prepared Product Catalog
-          |
-          +--------------------------> MongoDB Products
-          |
-Prepared Reviews
-          |
-Python Kafka Producer
-          |
-        Kafka
-          |
-Spark Structured Streaming
-          |
-Review Validation
-          |
-Broadcast Metadata Join
-          |
-Enriched Reviews
-          |
-          +--------------------------> MongoDB Reviews
-          |
-NLP Processing
-          |
-Feature–Opinion–Sentiment Extraction
-          |
-Feature Normalization
-          |
-Structured Customer Feedback
-          |
-          +--------------------------> MongoDB Feedback
-          |
-          +------------------+------------------+
-          |                  |                  |
-    Event-Time Windows      CMS                HLL
-    and Watermarking         |                  |
-          |                  |                  |
-          +------------------+------------------+
-                             |
-                   Analytical Result Storage
-                             |
-                     Spark SQL Analytics
-                             |
-                  Incremental LLM Reporting
-                             |
-                     Streamlit Dashboard
+Prepared Product Catalog -----------------> MongoDB products
+Prepared Reviews -> Python Producer -> Kafka
+                                        |
+                 +----------------------+------------------+
+                 |                                         |
+          Main Spark Consumer                       EventTimeStream
+          Validation + Metadata                     Validation
+                 |                                  Windows + Watermark
+          NLP + Rule-based Normalization                   |
+                 |                                  Rating Aggregations
+          MongoDB reviews + feedback                MongoDB review_windows
+                 |                                         |
+                 +----------------------+------------------+
+                                        |
+                        Spark SQL / CMS / HLL analytics
+                                        |
+                          LLM + Previous Reports
+                                        |
+                             MongoDB reports
+                                        |
+                            Streamlit Dashboard
 ```
 
-The target architecture represents the intended complete system.
-
-The individual NLP, Spark SQL, CMS, and HLL implementations are available. Their complete integration with streaming, MongoDB feedback storage, event-time processing, reporting, and dashboard visualization remains in progress.
+Product-level windows do not depend on NLP. Historical feature-level trends can be calculated separately from normalized feedback using Spark SQL. CMS/HLL input alignment, streaming integration, reporting and dashboard connections require final team validation.
 
 ## 4. System Components
 
@@ -256,7 +204,7 @@ The producer:
 
 Reviews from different brands and products are published into a shared Kafka topic.
 
-The default replay rate is three reviews per second. Higher replay rates will be evaluated during performance testing.
+The default replay rate is three reviews per second. Higher replay rates have been evaluated for standalone event-time streaming; integrated throughput remains to be measured.
 
 Kafka provides a buffer between the producer and downstream Spark processing.
 
@@ -295,15 +243,15 @@ Spark consumes incoming Kafka review messages, validates their structure, enrich
 - Local NLP checkpoint and output binding.
 - Micro-batch caching and resource cleanup.
 
+#### Independent Event-Time Query
+
+`EventTimeStream.scala` implements stateful product-level window aggregations, watermarking, MongoDB window persistence and streaming metrics. Component-level testing is complete. See [Event-Time Streaming](../tasks/event_time_streaming.md).
+
 #### Remaining Functionality
 
 - Validation of metadata propagation through NLP output.
 - Integration of NLP feedback storage with MongoDB.
-- Event-time windowed aggregations.
-- Watermarking and late-event handling.
-- Stateful streaming analytics.
 - Integration of CMS and HLL into the streaming workflow.
-- Storage of streaming analytical results.
 - Full-dataset performance and reliability evaluation.
 
 The combined streaming consumer preserves the existing NLP benchmark and checkpoint recovery interfaces.
@@ -462,45 +410,26 @@ See [NLP Implementation](../tasks/nlp_implementation.md) and [NLP Evaluation](nl
 
 ### 4.6 Event-Time Processing
 
-The system preserves the original customer review timestamp throughout the pipeline.
+`EventTimeAnalytics.scala` compares historical window durations using all 24,336 selected reviews. `EventTimeStream.scala` independently consumes Kafka reviews, validates them, and aggregates by `parent_asin` and original `review_datetime` (UTC).
 
-The primary event-time field is:
-
-```text
-review_datetime
-```
-
-Spark processes this field as `TimestampType` using UTC.
-
-The prepared review dataset is replayed in chronological order to support historical event-time processing.
-
-The planned stateful streaming component uses:
-
-- Event-time windows.
-- Watermarks.
-- Windowed aggregations.
-- Late-event handling.
-- Checkpoint-based state recovery.
-
-The intended analytics include:
-
-- Review activity over time.
-- Feature discussion frequencies.
-- Sentiment distributions over time.
-- Complaint frequency trends.
-- Changes in customer feedback across historical periods.
-
-The system distinguishes between:
-
-| Time Type | Description |
+| Parameter | Value |
 |---|---|
-| Event time | Original customer review creation time |
-| Kafka arrival time | Time associated with the Kafka message |
-| Processing time | Time when Spark processes the replayed review |
+| Tumbling window | 90 days |
+| Watermark | 7 days |
+| Trigger | 5 seconds |
+| Output mode | Update |
+| Shuffle partitions | 4 |
+| MongoDB collection | `review_windows` |
 
-Window duration and watermark delay will be selected based on the historical review distribution and streaming evaluation.
+The 90-day duration was selected because 66.76% of non-empty product windows contain at least ten reviews, compared with 19.25% for 30 days and 0.56% for seven days. The watermark, trigger and partition count are initial engineering choices, not optimized parameters.
 
-**Status:** Pending implementation.
+Each window stores total review count and counts for ratings one through five. Watermarking removes expired aggregation state without deleting historical MongoDB documents. Deterministic window IDs, a unique index and upserts prevent duplicate window documents on repeated writes. Separate checkpoints preserve query offsets and state.
+
+Event time is the original review creation time, distinct from Kafka arrival and Spark processing time. Windows are fixed 90-day intervals, not calendar quarters. Feature-level sentiment trends are not part of this query and can be calculated from stored normalized feedback.
+
+See [Event-Time Streaming](../tasks/event_time_streaming.md) for experiments and execution details.
+
+**Status:** Implemented and component-tested. Full pipeline and dashboard integration remain pending.
 
 ### 4.7 Probabilistic Data Structures
 
@@ -575,6 +504,7 @@ Different data entities are maintained in separate collections.
 | `products` | Complete product catalog | Planned |
 | `reviews` | Enriched customer reviews | Implemented and tested |
 | `feedback` | Structured NLP feedback records | Planned |
+| `review_windows` | Product-level historical rating aggregations | Implemented and tested |
 | `analytics` | Analytical results | Proposed |
 | `reports` | Versioned LLM-generated reports | Proposed |
 
@@ -611,6 +541,10 @@ Each feedback record is identified by its deterministic `feedback_id`.
 A review may have multiple associated feedback records.
 
 Separating feedback from reviews prevents review replacement operations from overwriting downstream NLP results.
+
+#### Window Storage
+
+The independent event-time query stores updated aggregations in `review_windows` using deterministic `window_id` values, unique indexing and upserts. Window timestamps are serialized as strings. Active windows may change as new reviews arrive.
 
 #### Testing Isolation
 
@@ -745,54 +679,30 @@ Scala Spark Preparation
 ### 5.2 Streaming Flow
 
 ```text
-reviews_selected.jsonl
-        |
-Python Kafka Producer
-        |
-Kafka
-        |
-Spark Structured Streaming
-        |
-JSON Parsing and Review Validation
-        |
-Broadcast Join with products.jsonl
-        |
-Enriched Reviews
-        |
-        +--> Console Testing
-        |
-        +--> MongoDB Review Storage
-        |
-        +--> Local NLP Processing
-                    |
-              Structured Feedback
-                    |
-              Local JSON Output
+reviews_selected.jsonl -> Python Producer -> Kafka
+    +--> Main Spark Consumer -> Validation -> Metadata Join
+    |        -> Review/NLP output according to selected mode
+    +--> EventTimeStream -> Validation -> Watermark -> Windows
+             -> MongoDB review_windows
 ```
 
-The execution mode determines which output path is used by the streaming consumer.
+The queries have independent checkpoints and consume the same stream.
 
 ### 5.3 Target Analytics and Reporting Flow
 
 ```text
-Structured Customer Feedback
-        |
-        +--> Event-Time Aggregations
-        |
-        +--> CMS and HLL
-        |
-        +--> MongoDB Feedback Storage
-                  |
-             Spark SQL
-                  |
-          Analytical Results
-                  |
-          LLM Report Generation
-                  |
-          Streamlit Dashboard
+MongoDB reviews + normalized feedback + review_windows
+                         |
+               Spark SQL / CMS / HLL
+                         |
+                Analytical Results
+                         |
+          LLM + Previous Reports -> MongoDB reports
+                         |
+                  Streamlit Dashboard
 ```
 
-This flow represents the intended integration of the downstream components rather than an already validated end-to-end execution.
+Downstream integration remains to be validated. Historical feature aggregations may use the original feedback timestamp and normalized feature without another stateful query.
 
 ## 6. Team Responsibilities
 
@@ -900,6 +810,12 @@ All team members collaborate on component integration, testing, performance eval
 | NLP inference batch size | 4 |
 | NLP maximum processing chunk size | 32 |
 | T5 inference threads | 4 |
+| Event-time window | 90 days |
+| Event-time watermark | 7 days |
+| Event-time trigger | 5 seconds |
+| Event-time output mode | Update |
+| Event-time starting offsets | `earliest` |
+| Event-time collection | `review_windows` |
 
 ### 8.2 Environment Variables
 
@@ -927,6 +843,11 @@ All team members collaborate on component integration, testing, performance eval
 | `REVIEWLENS_T5_TOKENIZER` | T5 tokenizer file |
 | `REVIEWLENS_AMAZON_MODEL` | Amazon sentiment model location |
 | `REVIEWLENS_FEATURE_ALIASES` | Custom feature normalization aliases |
+| `EVENT_TIME_WINDOW` | Window duration override |
+| `EVENT_TIME_WATERMARK` | Watermark delay override |
+| `EVENT_TIME_STARTING_OFFSETS` | Initial offsets for a new event-time query |
+| `EVENT_TIME_COLLECTION` | Window collection override |
+| `EVENT_TIME_CHECKPOINT` | Event-time checkpoint override |
 
 The Python producer loads configuration from `.env`.
 
@@ -983,6 +904,14 @@ Local NLP mode requires the configured NLP model assets and tokenizer.
 
 The static product catalog must be available for all three main execution modes.
 
+Event-time analytics:
+
+```bash
+sbt "runMain reviewlens.streaming.EventTimeStream reviews mongodb"
+```
+
+The event-time query also supports `console`. MongoDB mode requires `MONGODB_URI`. Use a fresh checkpoint and isolated collection for changed window settings or test replays.
+
 ### 8.5 Checkpoint Management
 
 Each execution mode maintains its own checkpoint configuration.
@@ -992,6 +921,7 @@ Each execution mode maintains its own checkpoint configuration.
 | Console | `data/checkpoints/<topic>_console` |
 | MongoDB | `data/checkpoints/reviews` |
 | Local NLP | `artifacts/live_nlp/<topic>/checkpoint` |
+| Event-time | `data/checkpoints/<topic>_event_time_<sink>` |
 
 The default local NLP batch output directory is:
 
@@ -1155,6 +1085,24 @@ These results confirm compilation compatibility between the combined streaming c
 
 Compilation does not replace runtime integration testing or execution of the NLP regression tests.
 
+### 10.8 Event-Time Streaming Evaluation
+
+The 100-review correctness test produced 50 windows with zero mismatches or duplicate IDs. Restart preserved existing results; replay matched all 50 documents without inserting new ones. A controlled five-event test accepted four reviews and dropped one row targeting an expired window.
+
+| Metric | 3/sec | 10/sec | 50/sec |
+|---|---:|---:|---:|
+| Actual producer rate | 2.99 | 9.90 | 48.12 |
+| Spark throughput (reviews/sec) | 2.94 | 9.17 | 33.38 |
+| Average non-empty batch duration (s) | 7.74 | 8.39 | 9.98 |
+| Peak state memory (KiB) | 11.29 | 22.02 | 41.13 |
+| Expired states removed | 136 | 136 | 136 |
+| Reviews | 1,000 | 1,000 | 1,000 |
+| Unique window documents | 150 | 150 | 150 |
+| Watermark drops | 0 | 0 | 0 |
+| Final Kafka backlog | 0 | 0 | 0 |
+
+All clean runs passed aggregate count, uniqueness and rating consistency checks. Throughput excludes empty batches. The interrupted initial 50/sec run was excluded and repeated with isolated resources. These are standalone finite-workload results, not sustained integrated throughput.
+
 ## 11. Architecture Status
 
 | Component | Status |
@@ -1181,8 +1129,10 @@ Compilation does not replace runtime integration testing or execution of the NLP
 | NLP checkpoint recovery | Implemented |
 | NLP metadata propagation | Pending completion and validation |
 | NLP MongoDB feedback storage | Pending |
-| Event-time windows | Pending |
-| Watermarking | Pending |
+| Event-time windows | Implemented and tested |
+| Watermarking | Implemented and tested |
+| Window persistence | Implemented and tested |
+| Event-time component performance evaluation | Completed |
 | Spark SQL analytics | Implementation available; integration pending |
 | Count-Min Sketch | Implementation available; integration pending |
 | HyperLogLog | Implementation available; integration pending |
@@ -1211,7 +1161,7 @@ Exact reproduction of the retrieved dataset has not been independently verified.
 
 Original Amazon ratings, prices, and product information represent historical dataset snapshots.
 
-The historical review distribution is uneven across years. Event-time window duration and watermark delay must account for this distribution.
+The historical review distribution is uneven across years. The 90-day window was selected empirically; the seven-day watermark and five-second trigger were not optimized. Micro-batches frequently exceeded the trigger. The event-time benchmarks do not establish maximum sustainable throughput or full-pipeline performance. Exact per-window equality was verified for 100 reviews; the 1,000-review experiments verified totals, uniqueness and rating consistency. Restart with additional new events was not separately tested.
 
 The current replay rate of three reviews per second is an initial configuration rather than a demonstrated maximum sustainable throughput.
 

@@ -166,9 +166,20 @@ See the task documentation for detailed configuration and troubleshooting.
 - MongoDB storage using bulk upserts.
 - Configurable checkpoints and duplicate-prevention testing.
 
+### Event-Time Streaming Analytics
+
+Run stateful product-level analytics using 90-day tumbling windows and a seven-day watermark.
+
+```bash
+sbt "runMain reviewlens.streaming.EventTimeStream reviews mongodb"
+```
+
+The consumer independently reads Kafka reviews and stores historical rating distributions in MongoDB's `review_windows` collection.
+
+See [Event-Time Streaming Documentation](tasks/event_time_streaming.md) for configuration, experiments and performance results.
+
 ### In Progress and Next Steps
 
-- Event-time windows and watermarking.
 - NLP feature–opinion–sentiment extraction and normalization.
 - Product catalog and structured feedback storage.
 - Spark SQL and batch analytics.
