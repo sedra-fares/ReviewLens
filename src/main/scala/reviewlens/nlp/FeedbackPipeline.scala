@@ -42,14 +42,46 @@ object FeedbackPipeline {
       env.getOrElse("REVIEWLENS_AMAZON_MODEL",Settings().amazonModel))
   }
 
-  final case class Original(review_id: String, asin: String, parent_asin: String, user_id: String, rating: Int,
-      title: String, text: String, timestamp: Long, review_datetime: Timestamp, helpful_vote: Option[Long],
-      verified_purchase: Boolean)
-  final case class Feedback(feedback_id: String, review_id: String, parent_asin: String, asin: String, user_id: String,
-      event_timestamp: Timestamp, feedback_type: String, feature_raw: Option[String], feature_normalized: Option[String],
-      opinion: Option[String], sentiment: String, sentiment_model: String, source_text: String, nlp_text: String,
-      feature_start: Option[Int], feature_end: Option[Int], opinion_start: Option[Int], opinion_end: Option[Int],
-      extraction_status: String, fallback_reason: Option[String], model_version: String)
+  final case class Original(
+    review_id: String,
+    asin: String,
+    parent_asin: String,
+    user_id: String,
+    rating: Int,
+    title: String,
+    text: String,
+    timestamp: Long,
+    review_datetime: Timestamp,
+    helpful_vote: Option[Long],
+    verified_purchase: Boolean,
+    brand: String,
+    product_type: String
+  )
+  final case class Feedback(
+    feedback_id: String,
+    review_id: String,
+    parent_asin: String,
+    asin: String,
+    user_id: String,
+    event_timestamp: Timestamp,
+    feedback_type: String,
+    feature_raw: Option[String],
+    feature_normalized: Option[String],
+    opinion: Option[String],
+    sentiment: String,
+    sentiment_model: String,
+    source_text: String,
+    nlp_text: String,
+    feature_start: Option[Int],
+    feature_end: Option[Int],
+    opinion_start: Option[Int],
+    opinion_end: Option[Int],
+    extraction_status: String,
+    fallback_reason: Option[String],
+    model_version: String,
+    brand: String,
+    product_type: String
+  )
   final case class Enriched(review: Original, nlp_text: String, extraction_status: String, t5_status: String,
       fallback_status: String, fallback_reason: Option[String], input_truncated: Boolean, feedback: Seq[Feedback])
   private[nlp] final case class Prepared(review: Original, text: String, arrival: Option[Long] = None)
@@ -66,10 +98,27 @@ object FeedbackPipeline {
     * Offline callers may supply previously prepared text.
     */
   private[nlp] def prepare(row: Row): Prepared = {
-    val original = Original(row.getAs[String]("review_id"), row.getAs[String]("asin"), row.getAs[String]("parent_asin"),
-      row.getAs[String]("user_id"), row.getAs[Int]("rating"), row.getAs[String]("title"), row.getAs[String]("text"),
-      row.getAs[Long]("timestamp"), row.getAs[Timestamp]("review_datetime"),
-      Option(row.getAs[java.lang.Long]("helpful_vote")).map(_.longValue), row.getAs[Boolean]("verified_purchase"))
+    val original = Original(
+    row.getAs[String]("review_id"),
+    row.getAs[String]("asin"),
+    row.getAs[String]("parent_asin"),
+    row.getAs[String]("user_id"),
+    row.getAs[Int]("rating"),
+    row.getAs[String]("title"),
+    row.getAs[String]("text"),
+    row.getAs[Long]("timestamp"),
+    row.getAs[Timestamp]("review_datetime"),
+    Option(row.getAs[java.lang.Long]("helpful_vote")).map(_.longValue),
+    row.getAs[Boolean]("verified_purchase"),
+    row.getAs[String]("brand"),
+    row.getAs[String]("product_type")
+    )
+
+    require(
+    Option(original.brand).exists(_.trim.nonEmpty) &&
+    Option(original.product_type).exists(_.trim.nonEmpty),
+    s"Missing product metadata for review ${original.review_id}"
+    )
     val fields = row.schema.fieldNames.toSet
     Prepared(original, if (fields("nlp_text")) row.getAs[String]("nlp_text") else TextPreprocessor.preprocess(original.text),
       Option.when(fields("_arrival_ms"))(row.getAs[Long]("_arrival_ms")))
@@ -102,7 +151,7 @@ object FeedbackPipeline {
         Some(t.aspect),Some(aliases.getOrElse(canonicalFeature(t.aspect),canonicalFeature(t.aspect))),
         t.evidence.map(span => input.text.substring(span.start,span.end)),t.sentiment,T5Jvm.modelId,r.text,input.text,
         t.target.map(_.start),t.target.map(_.end),t.evidence.map(_.start),t.evidence.map(_.end),
-        "classified",None,T5Jvm.revision)
+        "classified", None, T5Jvm.revision,r.brand, r.product_type)
     }
     val reason = Option.when(features.isEmpty)(fallbackReason(evidence))
     val general = if (features.nonEmpty) Vector.empty else fallback.filter(Set("positive","negative")).toVector.map { label =>
@@ -111,7 +160,7 @@ object FeedbackPipeline {
       val identity = s"general\u001f${r.review_id}"
       val id = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(identity.getBytes(UTF_8)))
       Feedback(id,r.review_id,r.parent_asin,r.asin,r.user_id,r.review_datetime,"general",
-        None,None,None,label,ReviewSentiment.Amazon,r.text,input.text,None,None,None,None,"classified",reason,AmazonRevision)
+        None,None,None,label,ReviewSentiment.Amazon,r.text,input.text,None,None,None,None,"classified", reason, AmazonRevision,r.brand, r.product_type)
     }
     val feedback = features ++ general
     val outcome = if (feedback.nonEmpty) "classified"

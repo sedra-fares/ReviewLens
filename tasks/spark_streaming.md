@@ -2,7 +2,7 @@
 
 ## 1. Objective
 
-Implement Spark Structured Streaming to consume customer reviews from Kafka, parse and validate incoming records, enrich reviews with product metadata, and store enriched reviews in MongoDB Atlas.
+Implement Spark Structured Streaming to consume customer reviews from Kafka, parse and validate incoming records, enrich reviews with product metadata, and run NLP before storing enriched reviews and feedback in MongoDB Atlas.
 
 The pipeline preserves original review timestamps for subsequent event-time processing and analytics.
 
@@ -14,7 +14,7 @@ The pipeline preserves original review timestamps for subsequent event-time proc
 | Apache Spark 4.2.0 | Structured Streaming and DataFrames |
 | Apache Kafka 3.9.1 | Review event ingestion |
 | Spark Kafka Connector | Kafka integration |
-| Java 21 | JVM runtime |
+| Java 17 | Verified integrated JVM on Apple Silicon. The earlier Windows enrichment test used Java 21. |
 | sbt 1.11.7 | Build and execution |
 | MongoDB Atlas | Persistent storage |
 | MongoDB Scala Driver 5.13.0 | Database integration |
@@ -44,9 +44,9 @@ JSON Parsing and Review Validation
             |                   |
        Console Mode        MongoDB Mode
                                 |
-                          Bulk Upserts
+                          NLP Processing
                                 |
-                          MongoDB Atlas
+                     Atlas Reviews and Feedback
 ```
 
 Incoming reviews contain 11 fields. Metadata enrichment adds `brand` and `product_type`, producing 13-field review records.
@@ -153,7 +153,8 @@ A micro-batch fails if unmatched product references are detected.
 | Mode | Purpose |
 |---|---|
 | `console` | Display enriched reviews without database writes |
-| `mongodb` | Store enriched reviews in MongoDB Atlas |
+| `mongodb` | Run NLP and store enriched reviews and feedback in Atlas |
+| `local-json` | Run NLP and write checkpointed local results |
 
 Console mode uses a separate checkpoint to avoid interfering with database streaming queries.
 
@@ -161,33 +162,13 @@ MongoDB mode supports configurable collection names and checkpoint locations.
 
 ### 4.7 MongoDB Integration
 
-Enriched reviews are stored in the `reviewlens` database.
-
-The default collection is `reviews`.
-
-The application converts Spark records into JSON documents and performs bulk writes in groups of up to 500 records.
-
-Each review is stored using a replacement upsert:
-
-```scala
-new ReplaceOneModel[Document](
-  Document("review_id" -> document.get("review_id")),
-  document,
-  ReplaceOptions().upsert(true)
-)
-```
-
-The deterministic `review_id` allows existing documents to be matched rather than inserting duplicate reviews during repeated processing.
-
-A unique index on `review_id` should be maintained in the destination collection.
-
-NLP feedback should be stored separately to avoid overwriting it during review replacement.
+The default Atlas collections are `reviewlens.reviews` and `reviewlens.feedback`. The [current MongoDB integration](mongodb_setup.md#3-spark-streaming-integration) uses review `$set` upserts and separate feedback writes. The replacement upserts in the historical results below were part of the earlier enrichment-only consumer.
 
 ### 4.8 Checkpointing and Resource Management
 
 The default MongoDB checkpoint is:
 
-`data/checkpoints/reviews`
+`data/checkpoints/<topic>_nlp_mongodb`
 
 Console mode uses:
 
@@ -209,7 +190,8 @@ The application uses `try` and `finally` blocks to release cached DataFrames, cl
 | `PRODUCTS_DATA_PATH` | data/processed/products.jsonl |
 | `MONGODB_URI` | Required for MongoDB mode |
 | `MONGODB_COLLECTION` | reviews |
-| `SPARK_CHECKPOINT_LOCATION` | data/checkpoints/reviews |
+| `MONGODB_FEEDBACK_COLLECTION` | feedback |
+| `REVIEWLENS_NLP_MONGO_CHECKPOINT` | `data/checkpoints/<topic>_nlp_mongodb` |
 
 Scala reads configuration from the process environment using `sys.env`. It does not automatically load `.env`.
 
@@ -222,7 +204,7 @@ KafkaStreamConsumer <topic> <sink-mode> <starting-offsets>
 | Argument | Supported Values | Default |
 |---|---|---|
 | Topic | Existing Kafka topic | reviews |
-| Sink mode | console, mongodb | mongodb |
+| Sink mode | console, mongodb, local-json | mongodb |
 | Starting offsets | earliest, latest | latest |
 
 ## 6. Setup and Execution
@@ -262,41 +244,7 @@ sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test co
 
 ### Configure MongoDB Mode
 
-Load the MongoDB URI from the local `.env` file:
-
-```powershell
-$env:MONGODB_URI = python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('MONGODB_URI') or '')"
-```
-
-Configure an isolated collection and checkpoint:
-
-```powershell
-$env:MONGODB_COLLECTION = "reviews_enrichment_test"
-$env:SPARK_CHECKPOINT_LOCATION = "data/checkpoints/reviews_enrichment_mongodb_test"
-```
-
-Run the streaming application:
-
-```powershell
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test mongodb earliest"
-```
-
-Use Ctrl+C to stop the application after processing completes.
-
-### Run the Main Pipeline
-
-```powershell
-$env:MONGODB_COLLECTION = "reviews"
-$env:SPARK_CHECKPOINT_LOCATION = "data/checkpoints/reviews"
-```
-
-```powershell
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews mongodb latest"
-```
-
-For a new query using `latest`, start the producer after the streaming application initializes.
-
-Use a new dedicated checkpoint and `earliest` when intentionally replaying existing Kafka messages.
+Use the [current integrated run instructions](nlp_implementation.md#run-the-integrated-pipeline) for isolated testing or prepare a coordinated operational cutover using the [Atlas checklist](mongodb_setup.md#cutover-checks). The commands are verified on Apple Silicon. The Windows settings below relate to the earlier enrichment-only test.
 
 ## 7. Testing Results
 
@@ -337,7 +285,7 @@ The test used the isolated collection:
 
 `reviewlens.reviews_enrichment_test`
 
-After the initial execution, the same Kafka messages were reprocessed using a new checkpoint:
+In that historical test, the earlier consumer replayed the same Kafka messages with a new checkpoint. These commands describe the old implementation:
 
 ```powershell
 $env:SPARK_CHECKPOINT_LOCATION = "data/checkpoints/reviews_enrichment_retry_test"
@@ -442,11 +390,10 @@ Related documentation:
 - Streaming validation does not enforce every offline validation constraint.
 - Updating the static product catalog requires restarting the streaming application.
 - Unmatched product references cause the affected micro-batch to fail.
-- MongoDB replacement operations overwrite existing base review documents.
-- The current JSON serialization stores review datetimes as strings and may omit null-valued fields.
-- Integration and replay tests cover 30 reviews rather than the complete dataset.
+- The Atlas writer stores review datetimes as UTC strings and includes explicit nulls.
+- Full-dataset validation remains open. The [integrated Atlas benchmark](../docs/nlp_evaluation.md#integrated-mongodb-benchmark) used 300 reviews.
 - Duplicate prevention has been verified, but complete exactly-once processing has not been established.
-- Full-dataset throughput, latency, and Kafka backlog remain untested.
+- The Atlas pipeline writes to two collections non-atomically.
 
 ## 11. Status and Next Steps
 
@@ -459,7 +406,7 @@ The next development stage includes:
 - Event-time windows using `review_datetime`.
 - Watermark configuration and late-event testing.
 - Stateful streaming aggregations.
-- NLP and probabilistic analytics integration.
+- Probabilistic analytics integration.
 - Full-pipeline performance and reliability evaluation.
 
 Event-time processing will be implemented in the `event-time-processing` branch.
