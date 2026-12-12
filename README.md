@@ -33,38 +33,36 @@ The preparation pipeline generates:
 
 ## System Architecture
 
-```text
 Amazon Reviews and Product Metadata
-                 |
-       Scala Spark Data Preparation
-                 |
-       +---------+---------+
-       |                   |
- products.jsonl    reviews_selected.jsonl
-       |                   |
-       |           Python Kafka Producer
-       |                   |
-       |                 Kafka
-       |                   |
-       +----> Spark Structured Streaming
-                           |
-              Validation and Enrichment
-                           |
-                           |
-                     NLP Processing
-                           |
-                  MongoDB Atlas Reviews
-                       and Feedback
-                           |
-                              Streaming Analytics
-                              Windows / CMS / HLL
-                                        |
-                              MongoDB + Spark SQL
-                                        |
-                              Incremental LLM Reports
-                                        |
-                               Streamlit Dashboard
-```
+|
+Scala Spark Data Preparation
+|
++---------+-------------------+
+|                             |
+products.jsonl            reviews_selected.jsonl
+|                             |
+|                     Python Kafka Producer
+|                             |
+|                           Kafka
+|                             |
+|             +---------------+---------------+
+|             |                               |
+|     KafkaStreamConsumer               EventTimeStream
+|     Parsing and Validation         Parsing and Validation
++---> Metadata Enrichment                     |
+|                       Windows and Watermark
+NLP Processing                        |
+|                       Rating Aggregations
+MongoDB Reviews and Feedback               |
+|                     MongoDB review_windows
+|                               |
++---------------+---------------+
+|
+Spark SQL / CMS / HLL
+|
+Incremental LLM Reports
+|
+Streamlit Dashboard
 
 The integrated ingestion path runs through MongoDB Atlas. The analytics, reporting, and dashboard stages show the intended downstream architecture.
 
@@ -171,10 +169,22 @@ See the task documentation for detailed configuration and troubleshooting.
 - Broadcast stream–static metadata enrichment.
 - Integrated NLP and MongoDB Atlas storage for enriched reviews and feedback.
 - Configurable checkpoints and duplicate-prevention testing.
+- Stateful event-time windows, watermarking, MongoDB window storage, and component-level performance evaluation.
+
+### Event-Time Streaming Analytics
+
+Run stateful product-level analytics using 90-day tumbling windows and a seven-day watermark.
+
+```bash
+sbt "runMain reviewlens.streaming.EventTimeStream reviews mongodb"
+```
+
+The consumer independently reads Kafka reviews and stores historical rating distributions in MongoDB's `review_windows` collection.
+
+See [Event-Time Streaming Documentation](tasks/event_time_streaming.md) for configuration, experiments and performance results.
 
 ### In Progress and Next Steps
 
-- Event-time windows and watermarking.
 - Product catalog storage.
 - Spark SQL and batch analytics.
 - Count-Min Sketch and HyperLogLog evaluation.
