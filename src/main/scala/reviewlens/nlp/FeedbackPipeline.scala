@@ -8,7 +8,9 @@ import java.util.{HexFormat, Locale}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import reviewlens.nlp.aos.{T5Jvm, T5Projection}
 import reviewlens.nlp.sentiment.ReviewSentiment
+import scala.io.{Codec, Source}
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** Defines the enriched review contract and the rules shared by serving and offline
@@ -17,7 +19,30 @@ import scala.util.control.NonFatal
   */
 object FeedbackPipeline {
   val AmazonRevision = "en_5.2.0_3.0_1700338170740"
-  val defaultAliases: Map[String,String] = Map("battery life" -> "battery", "phone battery" -> "battery", "display" -> "screen")
+  private val aliasResource = "reviewlens/nlp/feature_aliases.tsv"
+  lazy val defaultAliases: Map[String,String] =
+    Using.resource(Source.fromResource(aliasResource)(Codec.UTF8)) { source =>
+      readAliases(source.getLines(), aliasResource)
+    }
+
+  private def readAliases(lines: Iterator[String], source: String): Map[String,String] = {
+    val entries = lines.zipWithIndex.filterNot { case (line, _) =>
+      line.strip().isEmpty || line.strip().startsWith("#")
+    }.map { case (line, index) =>
+      val fields = line.split("\t", -1).map(canonicalFeature)
+      require(fields.length == 2 && fields.forall(_.nonEmpty),
+        s"$source:${index + 1}: expected a feature and canonical name separated by one tab")
+      fields(0) -> fields(1)
+    }.toVector
+    val aliases = entries.foldLeft(Map.empty[String,String]) { case (result, (alias, canonical)) =>
+      require(result.get(alias).forall(_ == canonical), s"$source: conflicting targets for '$alias'")
+      result.updated(alias, canonical)
+    }
+    entries.foreach { case (alias, canonical) =>
+      require(!aliases.contains(canonical), s"$source: '$alias' points to another alias '$canonical'")
+    }
+    aliases
+  }
   final case class Settings(threads: Int = 4, batchSize: Int = 4, maxBatchRows: Int = 32,
       aliases: Map[String,String] = defaultAliases, graphs: Path = T5Jvm.assets,
       tokenizer: Path = T5Jvm.source.resolve("tokenizer.json"),
@@ -27,13 +52,9 @@ object FeedbackPipeline {
   def fromEnvironment(env: Map[String,String] = sys.env): Settings = {
     def integer(name: String, default: Int): Int = env.get(name).fold(default)(_.toInt)
     val aliases = env.get("REVIEWLENS_FEATURE_ALIASES").fold(defaultAliases) { file =>
-      import scala.jdk.CollectionConverters._
-      java.nio.file.Files.readAllLines(Paths.get(file)).asScala.iterator.map(_.strip())
-        .filterNot(line => line.isEmpty || line.startsWith("#")).map { line =>
-          val fields = line.split("\t", -1).map(canonicalFeature)
-          require(fields.length == 2 && fields.forall(_.nonEmpty), "Expected tab-separated feature and alias")
-          fields(0) -> fields(1)
-        }.toMap
+      Using.resource(Source.fromFile(file)(Codec.UTF8)) { source =>
+        readAliases(source.getLines(), file)
+      }
     }
     Settings(integer("REVIEWLENS_T5_THREADS",4), integer("REVIEWLENS_T5_BATCH_SIZE",4),
       integer("REVIEWLENS_NLP_MAX_BATCH_ROWS",32),aliases,
@@ -147,8 +168,9 @@ object FeedbackPipeline {
       attempted: Boolean, aliases: Map[String,String]): Enriched = {
     val r = input.review
     val features = evidence.projection.retained.map { t =>
+      val feature = canonicalFeature(t.aspect)
       Feedback(t.opinionId.get, r.review_id,r.parent_asin,r.asin,r.user_id,r.review_datetime,"feature",
-        Some(t.aspect),Some(aliases.getOrElse(canonicalFeature(t.aspect),canonicalFeature(t.aspect))),
+        Some(t.aspect),Some(aliases.getOrElse(feature,feature)),
         t.evidence.map(span => input.text.substring(span.start,span.end)),t.sentiment,T5Jvm.modelId,r.text,input.text,
         t.target.map(_.start),t.target.map(_.end),t.evidence.map(_.start),t.evidence.map(_.end),
         "classified", None, T5Jvm.revision,r.brand, r.product_type)

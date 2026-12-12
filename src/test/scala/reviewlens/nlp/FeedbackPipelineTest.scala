@@ -19,6 +19,7 @@ object FeedbackPipelineTest {
 
   def main(args: Array[String]): Unit = {
     require(args.length <= 1, "Optional argument: extracted Amazon model directory")
+    verifyAliasConfiguration()
     val spark = SparkSession.builder().appName("ReviewLens feedback pipeline regression").master("local[2]")
       .config("spark.ui.enabled", "false").config("spark.driver.host", "127.0.0.1")
       .config("spark.driver.bindAddress", "127.0.0.1").getOrCreate()
@@ -27,6 +28,33 @@ object FeedbackPipelineTest {
       verifyFeedbackAndReplay(spark)
       verifyStreamingSentiment(spark, args.headOption.getOrElse(FeedbackPipeline.fromEnvironment().amazonModel))
     } finally spark.stop()
+  }
+
+  private def verifyAliasConfiguration(): Unit = {
+    assert(Settings().aliases == defaultAliases)
+    assert(fromEnvironment(Map.empty).aliases == defaultAliases)
+    assert(defaultAliases.size == 42)
+    assert(defaultAliases.keySet.intersect(defaultAliases.values.toSet).isEmpty)
+    assert(defaultAliases.forall { case (alias, target) =>
+      canonicalFeature(alias) == alias && canonicalFeature(target) == target
+    })
+    val file = Files.createTempFile("reviewlens-feature-aliases", ".tsv")
+    val env = Map("REVIEWLENS_FEATURE_ALIASES" -> file.toString)
+    try {
+      Files.writeString(file, "# Custom dictionary\n\n  My  FEATURE \t Canonical  Label  \n", UTF_8)
+      assert(fromEnvironment(env).aliases == Map("my feature" -> "canonical label"))
+
+      Seq(
+        "test\tfirst\nTEST\tsecond\n" -> "conflicting targets",
+        "first\tsecond\nsecond\tthird\n" -> "points to another alias",
+        "first\tsecond\nsecond\tfirst\n" -> "points to another alias",
+        "same\tSAME\n" -> "points to another alias",
+        "first\tsecond\t\n" -> "separated by one tab"
+      ).foreach { case (contents, message) =>
+        Files.writeString(file, contents, UTF_8)
+        assert(Try(fromEnvironment(env)).failed.get.getMessage.contains(message))
+      }
+    } finally Files.deleteIfExists(file)
   }
 
   private def verifyFeedbackAndReplay(spark: SparkSession): Unit = {
@@ -75,6 +103,40 @@ object FeedbackPipelineTest {
     assert(result.feedback.forall(r => text.substring(r.opinion_start.get,r.opinion_end.get)==r.opinion.get))
     assert(result.feedback.map(_.feedback_id).distinct.size==2)
     assert(result==resolve(input,evidence,None,attempted=false,defaultAliases))
+    def feature(aspect: String, aliases: Map[String,String] = defaultAliases): Feedback = {
+      val body = s"The $aspect is excellent."
+      val raw = s"$aspect:excellent:positive"
+      val projected = project(body, raw)
+      assert(projected.retained.size == 1)
+      resolve(Prepared(original.copy(text = body), body),
+        Evidence("feature_scored", false, projected, raw, body), None, false, aliases).feedback.head
+    }
+    Seq(
+      "  TOUCH   Screen  " -> "touchscreen",
+      "touch pad" -> "touchpad",
+      "Track Pad" -> "touchpad",
+      "Mic" -> "microphone",
+      "NOISE CANCELLING" -> "noise cancellation",
+      "Bluetooth connectivity" -> "bluetooth connection",
+      "BATTERY   LIFE" -> "battery",
+      "phone battery" -> "battery",
+      "Display" -> "screen",
+      "Unknown   Feature" -> "unknown feature",
+      "Bluetooth range" -> "bluetooth range",
+      "Volume" -> "volume",
+      "Sound" -> "sound",
+      "Shock prevention" -> "shock prevention",
+      "Earcup" -> "earcup",
+      "Remote control" -> "remote control",
+      "SSID network name" -> "ssid network name"
+    ).foreach { case (aspect, expected) =>
+      val normalized = feature(aspect)
+      val baseline = feature(aspect, Map.empty)
+      assert(normalized.feature_raw.contains(aspect.strip()))
+      assert(normalized.feature_normalized.contains(expected))
+      assert(normalized.copy(feature_normalized = baseline.feature_normalized) == baseline)
+      assert(feature(expected).feature_normalized.contains(expected))
+    }
     val cue = Evidence("insufficient_evidence",false,project("Died after two months.","Died after two months:negative"),"")
     assert(fallbackIndices(Vector(evidence,cue,Evidence("empty_text",false,EmptyProjection,""),
       Evidence("inference_failure",false,EmptyProjection,""))) == Vector(1,3))
@@ -82,7 +144,9 @@ object FeedbackPipelineTest {
     assert(general.feedback.head.brand == original.brand)
     assert(general.feedback.head.product_type == original.product_type)
     assert(general.feedback.head.fallback_reason.contains("targetless_complaint") && general.feedback.head.feature_raw.isEmpty)
+    assert(general.feedback.head.feature_normalized.isEmpty)
     assert(general.feedback.head.opinion.isEmpty && general.feedback.head.feedback_type=="general")
+    assert(general == resolve(input,cue,Some("negative"),attempted=true,Map.empty))
     val failed = resolve(input,cue,None,attempted=true,defaultAliases)
     assert(failed.feedback.isEmpty && failed.review==original && failed.fallback_status=="inference_failure")
     val primaryFailure = resolve(input,Evidence("inference_failure",false,EmptyProjection,""),Some("negative"),true,defaultAliases)
@@ -106,7 +170,8 @@ object FeedbackPipelineTest {
       val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
       val savedGeneral = committed.linesIterator.map(mapper.readTree(_: String))
         .map(_.path("feedback").path(0)).find(_.path("feedback_type").asText() == "general").get
-      assert(savedGeneral.path("feature_raw").isNull && savedGeneral.path("opinion_start").isNull)
+      assert(savedGeneral.path("feature_raw").isNull && savedGeneral.path("feature_normalized").isNull &&
+        savedGeneral.path("opinion_start").isNull)
 
       val fresh = Files.createDirectory(directory.resolve("fresh"))
       val checkpoint = Files.createDirectory(directory.resolve("checkpoint"))
