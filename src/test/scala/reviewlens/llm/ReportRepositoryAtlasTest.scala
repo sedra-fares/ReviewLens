@@ -48,13 +48,13 @@ object ReportRepositoryAtlasTest {
         verifyPersistence(repository)
         val reports = database.getCollection(reportsName)
         val issues = database.getCollection(issuesName)
-        assert(await(reports.countDocuments().toFuture()) == 5L)
+        assert(await(reports.countDocuments().toFuture()) == 6L)
         assert(await(issues.countDocuments().toFuture()) == 3L)
         val mapper = new ObjectMapper()
         def fields(json: String): Set[String] = mapper.readTree(json).fieldNames().asScala.toSet
         assert(fields(await(reports.find().limit(1).head()).toJson()) == Set("_id", "parent_asin",
           "feature_normalized", "version", "positive_summary", "negative_summary", "statistics",
-          "recommendations", "submitted_feedback_ids", "generated_at"))
+          "recommendations", "submitted_feedback_ids", "generated_at", "new_issue_ids"))
         assert(fields(await(issues.find().limit(1).head()).toJson()) == Set("_id", "parent_asin",
           "feature_normalized", "name", "description", "evidence_ids", "first_detected_at", "last_updated_at"))
         println("PASS Atlas transaction support, report versions, scoped issues, rollback, retries, and exact processed IDs")
@@ -83,6 +83,7 @@ object ReportRepositoryAtlasTest {
     val state = await(repository.previousState(scope)).get
     assert(state.report == version1 && state.context.recommendations == initialOutput.recommendations)
     val firstIssues = await(repository.existingIssues(scope))
+    assert(version1.newIssueIds.toSet == firstIssues.map(_.issue.issueId).toSet)
     assert(state.context.issues == firstIssues.map(_.issue))
     val drain = firstIssues.find(_.issue.name == "Overnight drain").get
     val omitted = firstIssues.find(_.issue.name == "Loose connector").get
@@ -103,6 +104,7 @@ object ReportRepositoryAtlasTest {
     assert(updated.evidenceIds == Vector("f1", "f4") && updated.evidenceCount == 2)
     assert(updated.firstDetectedAt == drain.firstDetectedAt && updated.lastUpdatedAt == version2.generatedAt)
     assert(secondIssues.find(_.issue.name == "Charging failure").exists(_.evidenceIds == Vector("f5")))
+    assert(version2.newIssueIds == secondIssues.filter(_.issue.name == "Charging failure").map(_.issue.issueId))
     val processed = Set("f1", "f2", "f3", "f4", "f5", "f6")
     assert(await(repository.processedFeedbackIds(scope)) == processed)
 
@@ -119,12 +121,18 @@ object ReportRepositoryAtlasTest {
     val badContext = latest.context.copy(issues = latest.context.issues :+ missing)
     val rollbackOutput = output.copy(existingIssues = Vector(
       ExistingIssueUpdate(drain.issue.issueId, Vector("rollback")),
-      ExistingIssueUpdate(missing.issueId, Vector("rollback"))), newIssues = Vector.empty)
+      ExistingIssueUpdate(missing.issueId, Vector("rollback"))),
+      newIssues = Vector(NewIssue("Rolled back issue", "No issue should persist.", Vector("rollback"))))
     val rollback = increment(scope, badContext, evidence("rollback"), rollbackOutput)
     assert(Try(await(repository.saveIncremental(2, rollback))).failed.get == MissingIssue)
     assert(await(repository.latestReport(scope)).contains(version2))
     assert(await(repository.existingIssues(scope)) == secondIssues)
     assert(await(repository.processedFeedbackIds(scope)) == processed)
+
+    val noNew = increment(scope, latest.context, evidence("f7"), output.copy(
+      existingIssues = Vector(ExistingIssueUpdate(drain.issue.issueId, Vector("f7"))), newIssues = Vector.empty))
+    val version3 = await(repository.saveIncremental(2, noNew))
+    assert(version3.newIssueIds.isEmpty && await(repository.saveIncremental(2, noNew)) == version3)
 
     // Reuse one ID across different scopes to verify both report history and tracking isolation.
     Vector(GeneralScope("DEMO-A"), FeatureScope("DEMO-A", "display"), FeatureScope("DEMO-B", "battery")).foreach { other =>
@@ -135,6 +143,6 @@ object ReportRepositoryAtlasTest {
       assert(await(repository.processedFeedbackIds(other)) == Set("f1"))
       assert(await(repository.existingIssues(other)).isEmpty)
     }
-    assert(await(repository.processedFeedbackIds(scope)) == processed)
+    assert(await(repository.processedFeedbackIds(scope)) == processed + "f7")
   }
 }

@@ -71,7 +71,7 @@ object LlmReportJob {
       val reports = ReportRepository(mongo)
       Await.result(reports.initialize(), Duration.Inf)
       val generator = new ReportGenerator(feedback.fetch, feedback.fetchUnprocessed,
-        (messages, name, schema, tokens) => limits.call(llm.complete(messages, name, schema, tokens)), llm.model)
+        (messages, name, schema, tokens) => limits.call(llm.complete(messages, name, schema, tokens)), llm.model, ReportGenerator.requestBudget(sys.env))
       val job = new LlmReportJob(feedback, reports, generator, unavailable, config, limits, clock)
       println("Reporting started; verified Spark statistics unavailable")
       do {

@@ -19,7 +19,7 @@ import scala.util.control.NonFatal
 object ReportRepository {
   final case class StoredReport(id: String, scope: ReportScope, version: Long, positiveSummary: String,
                                 negativeSummary: String, statistics: ReportStatistics, recommendations: Vector[String],
-                                submittedFeedbackIds: Vector[String], generatedAt: Instant)
+                                submittedFeedbackIds: Vector[String], generatedAt: Instant, newIssueIds: Vector[String])
   final case class StoredIssue(issue: ExistingIssue, evidenceIds: Vector[String],
                                firstDetectedAt: Instant, lastUpdatedAt: Instant) {
     def evidenceCount: Int = evidenceIds.size
@@ -71,7 +71,8 @@ object ReportRepository {
       row.getString("positive_summary"), row.getString("negative_summary"),
       ReportStatistics(stats.getInt64("positive_count").getValue, stats.getInt64("negative_count").getValue,
         stats.getInt64("neutral_count").getValue),
-      strings(row, "recommendations"), strings(row, "submitted_feedback_ids"), date(row, "generated_at"))
+      strings(row, "recommendations"), strings(row, "submitted_feedback_ids"), date(row, "generated_at"),
+      if (row.contains("new_issue_ids")) strings(row, "new_issue_ids") else Vector.empty)
   }
 
   private def issueFrom(row: Document): StoredIssue =
@@ -169,6 +170,7 @@ final class ReportRepository private[llm] (client: MongoClient, reportsName: Str
       "new" -> output.newIssues.map(issue => Document("name" -> issue.name,
         "description" -> issue.description, "evidence" -> issue.evidenceIds)))
     val reportId = hash(intent.toJson())
+    val newIssueIds = output.newIssues.indices.map(index => hash(s"$reportId:$index")).toVector
     val operation = Filters.equal("_id", reportId)
 
     transaction { session =>
@@ -182,13 +184,13 @@ final class ReportRepository private[llm] (client: MongoClient, reportsName: Str
               val dateMillis = latest.fold(System.currentTimeMillis())(row =>
                 math.max(System.currentTimeMillis(), date(row, "generated_at").toEpochMilli + 1L))
               val now = BsonDateTime(dateMillis)
-              val row = fields ++ Document("_id" -> reportId, "generated_at" -> now)
+              val row = fields ++ Document("_id" -> reportId, "generated_at" -> now, "new_issue_ids" -> newIssueIds)
               val overlap = Filters.and(group, Filters.in("submitted_feedback_ids", submitted: _*))
               for {
                 duplicate <- reports.find(session, overlap).limit(1).headOption()
                 _ <- if (duplicate.isDefined) Future.failed(FeedbackAlreadyProcessed) else Future.unit
                 _ <- reports.insertOne(session, row).toFuture()
-                _ <- updateIssues(session, group, now, reportId, output)
+                _ <- updateIssues(session, group, now, newIssueIds, output)
               } yield reportFrom(row)
             }
           }
@@ -209,7 +211,7 @@ final class ReportRepository private[llm] (client: MongoClient, reportsName: Str
   }
 
   private def updateIssues(session: ClientSession, group: Document, now: BsonDateTime,
-                           reportId: String, output: ReportOutput): Future[Unit] = {
+                           newIssueIds: Vector[String], output: ReportOutput): Future[Unit] = {
     // A session runs one database operation at a time. Omitted issues never enter this update loop.
     val updates = output.existingIssues.foldLeft(Future.unit) { (prior, issue) =>
       prior.flatMap { _ =>
@@ -221,8 +223,8 @@ final class ReportRepository private[llm] (client: MongoClient, reportsName: Str
         }
       }
     }
-    val additions = output.newIssues.zipWithIndex.map { case (issue, index) =>
-      group ++ Document("_id" -> hash(s"$reportId:$index"),
+    val additions = output.newIssues.zip(newIssueIds).map { case (issue, id) =>
+      group ++ Document("_id" -> id,
         "name" -> issue.name, "description" -> issue.description, "evidence_ids" -> issue.evidenceIds.distinct,
         "first_detected_at" -> now, "last_updated_at" -> now)
     }

@@ -1,7 +1,8 @@
 package reviewlens.llm
 
 import java.nio.charset.StandardCharsets.UTF_8
-import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode}
+import scala.jdk.CollectionConverters._
 import reviewlens.llm.LlmClient.{Completion, Message, TokenUsage}
 import reviewlens.llm.LlmModels._
 import scala.concurrent.{ExecutionContext, Future, blocking}
@@ -24,19 +25,28 @@ object ReportGenerator {
   }
 
   private[llm] val MaxRequestBytes = 5000
+  private[llm] val MaxConfiguredRequestBytes = 32768
+
+  private[llm] def requestBudget(env: Map[String, String]): Int =
+    env.get("LLM_MAX_REQUEST_BYTES").fold(MaxRequestBytes)(_.trim.toIntOption
+      .filter(n => n > 0 && n <= MaxConfiguredRequestBytes)
+      .getOrElse(throw new IllegalArgumentException("LLM_MAX_REQUEST_BYTES must be between 1 and 32768")))
+
   private[llm] val MaxCompletionTokens = 2048
 
   def apply(repository: FeedbackRepository, client: LlmClient)
            (implicit ec: ExecutionContext): ReportGenerator =
-    new ReportGenerator(repository.fetch, repository.fetchUnprocessed, client.complete, client.model)
+    new ReportGenerator(repository.fetch, repository.fetchUnprocessed, client.complete, client.model, requestBudget(sys.env))
 }
 
 final class ReportGenerator private[llm] (
     fetch: ReportScope => Future[Vector[FeedbackEvidence]],
     fetchUnprocessed: (ReportScope, Set[String]) => Future[Vector[FeedbackEvidence]],
     complete: (Seq[Message], String, ObjectNode, Int) => Either[LlmClient.Error, Completion],
-    model: String)(implicit ec: ExecutionContext) {
+    model: String, maxRequestBytes: Int = ReportGenerator.MaxRequestBytes)(implicit ec: ExecutionContext) {
   import ReportGenerator._
+
+  require(maxRequestBytes > 0 && maxRequestBytes <= MaxConfiguredRequestBytes, "Invalid request budget")
 
   /** Build the first report from a bounded sample of the full scope and caller-supplied statistics. */
   def generate(scope: ReportScope, statistics: ReportStatistics): Future[Either[Failure, GeneratedReport[InitialReport]]] =
@@ -81,9 +91,9 @@ final class ReportGenerator private[llm] (
     // Measure the actual wire payload, including JSON escaping, the schema and prior context.
     val schema = ReportOutput.schema
     def fits(size: Int): Boolean = {
-      val messages = ReportPromptBuilder.build(inputFor(rows.take(size)))
+      val messages = ReportPromptBuilder.build(compact(inputFor(rows.take(size))))
       LlmClient.requestBody(model, messages, ReportOutput.schemaName, schema, MaxCompletionTokens)
-        .getBytes(UTF_8).length <= MaxRequestBytes
+        .getBytes(UTF_8).length <= maxRequestBytes
     }
     // Check whether the required context fits even before adding evidence.
     if (!fits(0)) return Left(contextFailure)
@@ -99,13 +109,54 @@ final class ReportGenerator private[llm] (
     if (low == 0) Left(RequestBudgetExceeded)
     else {
       val input = inputFor(rows.take(low))
-      val messages = ReportPromptBuilder.build(input)
+      val messages = ReportPromptBuilder.build(compact(input))
       // Make one request and validate citations against the exact input sent.
       blocking(complete(messages, ReportOutput.schemaName, schema, MaxCompletionTokens))
         .left.map(ApiFailure(_)).flatMap { reply =>
-          ReportValidator.validate(reply.content, input).left.map(InvalidReport(_))
+          restore(reply.content, input).flatMap(ReportValidator.validate(_, input)).left.map(InvalidReport(_))
             .map(GeneratedReport(input, _, reply.usage))
         }
     }
   }
+  private def feedbackRef(index: Int): String = s"F${index + 1}"
+  private def issueRef(index: Int): String = s"I${index + 1}"
+
+  // Assign references after ordering and trimming so they identify only evidence in this request.
+  private def compact(input: ReportInput): ReportInput = {
+    val evidence = input.evidence.zipWithIndex.map { case (row, index) =>
+      row.copy(feedbackId = feedbackRef(index))
+    }
+    input match {
+      case first: InitialReport => first.copy(evidence = evidence)
+      case next: IncrementalReport =>
+        val issues = next.previous.issues.zipWithIndex.map { case (issue, index) =>
+          issue.copy(issueId = issueRef(index))
+        }
+        next.copy(evidence = evidence, previous = next.previous.copy(issues = issues))
+    }
+  }
+
+  // Keep the provider response intact. Malformed fields retain their shape for the validator.
+  private def restore(response: ObjectNode, input: ReportInput): Either[String, ObjectNode] = {
+    val feedback = input.evidence.zipWithIndex.map { case (row, index) => feedbackRef(index) -> row.feedbackId }.toMap
+    val issues = input.existingIssues.zipWithIndex.map { case (issue, index) => issueRef(index) -> issue.issueId }.toMap
+    val restored = response.deepCopy()
+    val existing = restored.path("existing_issues").elements().asScala.collect { case issue: ObjectNode => issue }.toVector
+    val fresh = restored.path("new_issues").elements().asScala.collect { case issue: ObjectNode => issue }.toVector
+    for (issue <- existing if issue.path("issue_id").isTextual) {
+      issues.get(issue.path("issue_id").textValue()) match {
+        case Some(id) => issue.put("issue_id", id)
+        case None => return Left("unknown existing issue ID reference")
+      }
+    }
+    for (issue <- existing ++ fresh; refs <- Option(issue.get("evidence_ids")).collect { case a: ArrayNode => a };
+         index <- 0 until refs.size() if refs.get(index).isTextual) {
+      feedback.get(refs.get(index).textValue()) match {
+        case Some(id) => refs.set(index, refs.textNode(id))
+        case None => return Left("unknown feedback ID reference")
+      }
+    }
+    Right(restored)
+  }
+
 }

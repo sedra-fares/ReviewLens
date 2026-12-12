@@ -97,9 +97,9 @@ object LlmModels {
         positiveSummaryField -> stringType,
         negativeSummaryField -> stringType,
         existingIssuesField -> arrayOf(objectOf(issueIdField -> stringType,
-          evidenceIdsField -> arrayOf(stringType))),
+          evidenceIdsField -> arrayOf(stringType).put("minItems", 1))),
         newIssuesField -> arrayOf(objectOf(nameField -> stringType, descriptionField -> stringType,
-          evidenceIdsField -> arrayOf(stringType))),
+          evidenceIdsField -> arrayOf(stringType).put("minItems", 1))),
         recommendationsField -> arrayOf(stringType))
     }
   }

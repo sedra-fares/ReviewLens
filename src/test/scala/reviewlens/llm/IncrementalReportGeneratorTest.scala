@@ -44,8 +44,8 @@ object IncrementalReportGeneratorTest {
   private def response(): ObjectNode = mapper.readTree(
     """{"positive_summary":"Prior feedback praised all-day battery life.",
       |"negative_summary":"New feedback describes overnight drain and a charging failure.",
-      |"existing_issues":[{"issue_id":"issue-1","evidence_ids":["late-drain"]}],
-      |"new_issues":[{"name":"Charging failure","description":"The battery stopped charging.","evidence_ids":["new-charge"]}],
+      |"existing_issues":[{"issue_id":"I1","evidence_ids":["F2"]}],
+      |"new_issues":[{"name":"Charging failure","description":"The battery stopped charging.","evidence_ids":["F1"]}],
       |"recommendations":["Check standby power use.","Investigate charging failure."]}""".stripMargin)
     .asInstanceOf[ObjectNode]
 
@@ -62,7 +62,7 @@ object IncrementalReportGeneratorTest {
     val issues = context.path("existing_issues").elements().asScala.map { node =>
       ExistingIssue(node.path("issue_id").asText(), node.path("name").asText(), node.path("description").asText())
     }.toVector
-    assert(issues == previous.issues)
+    assert(issues == previous.issues.zipWithIndex.map { case (issue, index) => issue.copy(issueId = s"I${index + 1}") })
   }
 
   private def idsIn(data: JsonNode): Vector[String] =
@@ -83,7 +83,7 @@ object IncrementalReportGeneratorTest {
     val old = drain.copy(feedbackId = "old-evidence")
     val result = run(fixture(Vector(charging, old, drain), ids) { data =>
       assertContext(data)
-      assert(idsIn(data) == Vector("new-charge", "late-drain"))
+      assert(idsIn(data) == Vector("F1", "F2"))
       reply(response())
     }, ids).toOption.get
     assert(result.submittedFeedbackIds == Vector("new-charge", "late-drain"))
@@ -95,7 +95,7 @@ object IncrementalReportGeneratorTest {
     val positiveIds = Set(positive.feedbackId)
     val praised = run(fixture(Vector(positive), positiveIds) { data =>
       assertContext(data)
-      assert(idsIn(data) == Vector("new-praise"))
+      assert(idsIn(data) == Vector("F1"))
       val value = response().put("positive_summary", "New feedback still praises all-day battery life.")
         .put("negative_summary", previous.negativeSummary)
       value.putArray("existing_issues")
@@ -127,7 +127,7 @@ object IncrementalReportGeneratorTest {
     val batchIds = batch.map(_.feedbackId).toSet
     val trimmed = run(fixture(batch, batchIds) { data =>
       assertContext(data)
-      assert(idsIn(data) == batch.map(_.feedbackId).take(idsIn(data).size))
+      assert(idsIn(data) == Vector.tabulate(idsIn(data).size)(index => s"F${index + 1}"))
       assert(idsIn(data).size < batch.size)
       reply(response())
     }, batchIds).toOption.get
@@ -150,6 +150,8 @@ object IncrementalReportGeneratorTest {
       "unknown existing issue ID")
     invalid(_.path("new_issues").path(0).asInstanceOf[ObjectNode].put("name", " overnight  DRAIN "),
       "repeats the name of an existing issue")
+    invalid(_.path("existing_issues").path(0).asInstanceOf[ObjectNode].putArray("evidence_ids"),
+      "must contain supporting evidence")
     val trimmedReference = response()
     trimmedReference.path("new_issues").path(0).asInstanceOf[ObjectNode].putArray("evidence_ids").add(more.last.feedbackId)
     assert(run(fixture(batch, batchIds)(_ => reply(trimmedReference)), batchIds).left.toOption.exists {

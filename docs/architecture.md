@@ -561,6 +561,8 @@ For an eligible scope, the job reads previous report and issue context, asks the
 
 **Integration status.** Discovery, execution and transactional persistence are implemented. Production generation waits for Spark to expose verified full-scope feedback sentiment counts and cutoff alignment. Commands, demonstration defaults, limits and restart behavior are in the [reporting guide](llm_reporting.md#standalone-reporting-job).
 
+Each report version records `new_issue_ids` atomically with its issue inserts. The dashboard resolves those IDs from the latest report for the selected product and normalized feature. General product feedback uses a null feature. Empty arrays display no new issues and MongoDB retains historical issue records.
+
 ### 4.11 Dashboard
 
 **Technology:** Streamlit.

@@ -96,7 +96,7 @@ object ReportGeneratorTest {
       """{"positive_summary":"Customers praised all-day battery life.",
         |"negative_summary":"A customer reported overnight battery drain.",
         |"existing_issues":[],
-        |"new_issues":[{"name":"Overnight drain","description":"The battery drains while idle.","evidence_ids":["n1"]}],
+        |"new_issues":[{"name":"Overnight drain","description":"The battery drains while idle.","evidence_ids":["F2"]}],
         |"recommendations":["Check standby power use."]}""".stripMargin).asInstanceOf[ObjectNode]
     val usage = TokenUsage(Some(100), Some(40), Some(140))
     val generator = initialGenerator(
@@ -106,11 +106,22 @@ object ReportGeneratorTest {
         assert(body.getBytes(UTF_8).length <= MaxRequestBytes && max == 2048)
         val input = mapper.readTree(messages.last.content)
         assert(input.path("statistics").path("positive_count").asInt() == 40)
-        assert(input.path("evidence").path(0).path("feedback_id").asText() == "p1")
-        assert(input.path("evidence").path(1).path("feedback_id").asText() == "n1")
+        assert(input.path("evidence").path(0).path("feedback_id").asText() == "F1")
+        assert(input.path("evidence").path(1).path("feedback_id").asText() == "F2")
         assert(input.path("evidence").size() < evidence.size)
         Right(Completion(json, Some(usage)))
       }, model)
+    assert(requestBudget(Map.empty) == 5000)
+    assert(requestBudget(Map("LLM_MAX_REQUEST_BYTES" -> "9000")) == 9000)
+    for (invalidBudget <- Vector("0", "32769", "invalid"))
+      assert(scala.util.Try(requestBudget(Map("LLM_MAX_REQUEST_BYTES" -> invalidBudget))).isFailure)
+    val larger = new ReportGenerator(_ => Future.successful(Vector(positive, negative)),
+      (_, _) => Future.successful(Vector.empty), (_, _, schema, _) => {
+        assert(schema.path("properties").path("new_issues").path("items").path("properties")
+          .path("evidence_ids").path("minItems").asInt() == 1)
+        Right(Completion(json, None))
+      }, model, 10000)
+    assert(await(larger.generate(GeneralScope("x" * 6000), fixtureStatistics)).isRight)
     val result = await(generator.generate(feature, fixtureStatistics)).toOption.get
     assert(result.output.newIssues.head.evidenceIds == Vector("n1") && result.usage.contains(usage))
     assert(result.input.statistics == fixtureStatistics && result.input.evidence.size < evidence.size)
