@@ -52,7 +52,7 @@ Each stored version uses `feature_normalized: null` for its overall product scop
 - `analyzed_feedback_ids` records membership of the verified full Spark snapshot. It is a dataset boundary, not a claim that each record was individually evaluated by the LLM.
 - `new_issue_ids` contains the keys of issues inserted by that version. The four-field response still requires one or two nonblank recommendations.
 
-The first batch uses the prior committed product context when updating an existing product. Subsequent batches use the cumulative summaries, latest recommendations, and historical and newly detected issue names and descriptions. New issues accumulate in memory. Full-product Spark counts remain fixed across all batches of the same snapshot. Blank positive summaries retain their preceding value. For a blank or standalone no-complaints negative summary, the fold retains an established negative summary or uses a known issue description if available. Each intermediate response must pass four-field validation. The fold omits exact normalized names already in the known issue list. The earlier issue remains intact.
+The first batch uses the prior committed product context when updating an existing product. Subsequent batches use the cumulative summaries, latest recommendations, and historical and newly detected issue names and descriptions. New issues accumulate in memory. Full-product Spark counts remain fixed across all batches of the same snapshot. Blank positive summaries retain their preceding value. For a blank or standalone no-complaints negative summary, the fold retains an established negative summary or uses a known issue description if available. Each intermediate response must pass four-field validation. The validator checks every issue before retaining the first issue for each normalized name and omitting names already in the known issue list. The earlier issue remains intact.
 
 A product publishes one report version only after all selected batches succeed. A model, validation, or context-budget failure leaves the snapshot unpublished and its IDs uncommitted. A later run retries the whole sample. An uncertain database commit retries the completed result idempotently. If cumulative historical context and even one feedback record cannot fit, the job defers the product without discarding known issues. Model paraphrases can still omit a historical finding or repeat an issue under a different name.
 
@@ -70,7 +70,7 @@ const newlyDetected = ids.length ? db.issues.find({...scope, _id: {$in: ids}}).t
 
 Startup verification cannot detect later concurrent MongoDB changes. Stop reporting and rebuild the Spark export before restarting when data changes. Structural validation handles types and known-name duplicates. Semantic duplicate detection and factual grounding still depend on the model.
 
-## Production verification on 13 December 2026
+## Initial 1,000-review production verification on 13 December 2026
 
 The production workflow processed 1,000 stored reviews into 1,199 feedback records. After choosing an 8,192-token Ollama context and an 8,000-byte request budget, the completed run had 14 committed product reports and zero failed or deferred products, as recorded by the operator. The first and last report timestamps were 02:36:01 and 03:02:49 in Asia/Hebron. This 26-minute 48-second span includes the interruption between reporting attempts. Production request-level token totals and inference duration were unavailable for this review.
 
@@ -79,6 +79,22 @@ A read-only audit reverified the Spark export fingerprint in 4.524 seconds. All 
 The deployment check for the budget change was a separate read-only replay. Its six pending product samples submitted 493 records in 50 requests, used 37,902 prompt and 8,910 completion tokens, and took 286.230 seconds of Ollama-reported inference. The largest request was 6,947 bytes. Ollama reported 3.38 GB of resident model and context memory at 8,192 tokens. These measurements cover the replay rather than the full production run.
 
 Manual review of the 14 reports and all linked issues found semantic limitations. One wireless adapter report denied speed and quality complaints that were present in the sample. The iPod report duplicated the audiobook issue under two names. A headphone report listed praise for sound and ear pads as issues. A laptop sleeve report recommended removing a tag that a reviewer had attributed to a competing sleeve. The speaker report captured low volume and early failure while omitting the sampled missing-bass complaint. Treat these outputs as summaries of sampled feedback and review them before presenting individual issues as verified product defects.
+
+## Full historical production run on 13 December 2026
+
+The historical run resumed after the first 1,000 reviews. The producer acknowledged all **23,336 remaining reviews** in **7,937.74 seconds** (2 h 12 min 18 s, 2.94 reviews/sec). Spark committed Kafka end offset **24,366** in batch **4,001** and verified all **24,336 review IDs** in MongoDB before analytics. The Spark SQL export completed in **59 seconds**. The resulting snapshot contains **28,162 feedback records** across 50 products, with 18,696 feature opinions and 9,466 general records. Exact sentiment totals are 21,928 positive, 6,234 negative, and zero neutral.
+
+The first reporting pass at an 8,192-token context and an 8,000-byte request limit ran for **2,995 seconds** (49 min 55 s). It committed 49 of 50 products. Product `B0B6DPD19Z` failed on batch 3 after two accepted ten-record batches. A diagnostic retry identified duplicate normalized issue names within that response. The product validator now validates every issue, keeps the first entry for each normalized name, and continues filtering known names. It logs the product, batch number, and validator reason when validation fails.
+
+The recovery pass skipped the 49 completed products and committed one version-1 report for `B0B6DPD19Z` after all ten batches passed. It took **103 seconds** overall, including **41.115 seconds** reported by Ollama for the ten requests. The report records all 553 snapshot IDs, the 100 submitted sample IDs, and five newly detected issues. The 63 prior report versions and 933 prior issues were unchanged.
+
+The final inventory contains **50 current reports, 64 report versions, and 938 linked issues**. Fourteen products have two versions. The current reports contain 5,000 submitted IDs. Across all versions, 5,936 submitted IDs were verified against their respective snapshot additions, with no repeats across versions of the same product. The final audit matched product and sentiment counts to both Spark CSV and Atlas, verified analyzed membership and version continuity, and found no missing links, orphan issues, or repeated normalized names within a report.
+
+A final `--once` pass with writers stopped finished in **50.564 seconds** of wall time. It skipped all 50 previously analyzed products, committed zero reports, and recorded zero failed or deferred products. The local Ollama server logged zero generation requests during the pass. A full document comparison confirmed all 64 report versions and 938 issues were identical before and after it.
+
+The audit establishes structural correctness and reproduces all 50 current ordered samples. Evaluating semantic accuracy requires human review of the generated findings against the feedback. Model summaries may omit supported findings, state unsupported conclusions, or describe the same problem under different names. The earlier 1,000-review audit documents examples.
+
+The local historical orchestrator at `scripts/run-historical.sh` is specific to the verified 1,000-review starting boundary. It preserves the existing Spark checkpoint and requires a complete drain before Spark SQL runs. Use the standalone reporting command above for reporting-only checks or recovery on a completed historical snapshot.
 
 ## Verification
 

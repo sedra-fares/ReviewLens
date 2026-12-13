@@ -22,7 +22,8 @@ object ReportValidator {
       return Left("Each new issue requires a nonblank name and description")
     val names = items.map(item => normalize(item.path(nameField).textValue()))
     val known = input.existingIssues.iterator.map(issue => normalize(issue.name)).toSet
-    if (names.distinct.size != names.size || (!omitKnownRepeats && names.exists(known)))
+    val deduplicate = omitKnownRepeats && input.scope.isInstanceOf[ProductScope]
+    if ((!deduplicate && names.distinct.size != names.size) || (!omitKnownRepeats && names.exists(known)))
       return Left("New issue names must be distinct from one another and known issues")
 
     val recommendations = response.path(recommendationsField)
@@ -30,7 +31,9 @@ object ReportValidator {
         !recommendations.elements().asScala.forall(nonblank))
       return Left("Report requires one or two nonblank recommendations")
 
-    Right(ReportOutput(positive.textValue(), negative.textValue(), items.zip(names).collect {
+    val namedItems = items.zip(names)
+    val uniqueItems = if (deduplicate) namedItems.distinctBy(_._2) else namedItems
+    Right(ReportOutput(positive.textValue(), negative.textValue(), uniqueItems.collect {
       case (item, normalized) if !known(normalized) =>
         NewIssue(item.path(nameField).textValue(), item.path(descriptionField).textValue())
     },

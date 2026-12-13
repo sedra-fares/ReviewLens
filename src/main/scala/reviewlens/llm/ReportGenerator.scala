@@ -13,7 +13,7 @@ object ReportGenerator {
   case object RequestBudgetExceeded extends Failure
   case object PreviousContextBudgetExceeded extends Failure
   final case class ApiFailure(error: LlmClient.Error) extends Failure
-  final case class InvalidReport(reason: String) extends Failure
+  final case class InvalidReport(reason: String, batchNumber: Int) extends Failure
 
   final case class GeneratedReport[+A <: ReportInput](input: A, output: ReportOutput, usage: Option[TokenUsage],
       timings: Option[InferenceTimings] = None) {
@@ -59,9 +59,10 @@ final class ReportGenerator private[llm] (
     }
 
     @scala.annotation.tailrec
-    def next(offset: Int, prior: Option[PreviousReportContext], issues: Vector[NewIssue]): Either[Failure, GeneratedReport[ReportInput]] = {
+    def next(offset: Int, prior: Option[PreviousReportContext], issues: Vector[NewIssue],
+             batchNumber: Int): Either[Failure, GeneratedReport[ReportInput]] = {
       val budgetFailure = if (prior.isDefined) PreviousContextBudgetExceeded else RequestBudgetExceeded
-      submit(sample.slice(offset, offset + batchSize), rows => input(rows, prior), budgetFailure) match {
+      submit(sample.slice(offset, offset + batchSize), rows => input(rows, prior), budgetFailure, batchNumber) match {
         case Left(error) => Left(error)
         case Right(batch) =>
           onBatch(batch)
@@ -84,16 +85,16 @@ final class ReportGenerator private[llm] (
               ExistingIssue(s"in-memory-batch-$index", issue.name, issue.description)
             }
             next(consumed, Some(PreviousReportContext(output.positiveSummary, output.negativeSummary,
-              output.recommendations, known)), accumulated)
+              output.recommendations, known)), accumulated, batchNumber + 1)
           }
       }
     }
-    next(0, previous, Vector.empty)
+    next(0, previous, Vector.empty, 1)
   }
 
   // generateProduct checks uniqueness and passes a nonempty, ordered slice of the sample.
   private def submit(rows: Vector[FeedbackEvidence], inputFor: Vector[FeedbackEvidence] => ReportInput,
-                     contextFailure: Failure): Either[Failure, GeneratedReport[ReportInput]] = {
+                     contextFailure: Failure, batchNumber: Int): Either[Failure, GeneratedReport[ReportInput]] = {
 
     // Measure the actual wire payload, including JSON escaping, the schema and prior context.
     val schema = ReportOutput.schema
@@ -122,7 +123,7 @@ final class ReportGenerator private[llm] (
       // Keep the full application input for validation and persistence.
       blocking(complete(messages, schema))
         .left.map(ApiFailure(_)).flatMap { reply =>
-          ReportValidator.validate(reply.content, input, omitKnownRepeats = true).left.map(InvalidReport(_))
+          ReportValidator.validate(reply.content, input, omitKnownRepeats = true).left.map(InvalidReport(_, batchNumber))
             .map(GeneratedReport(input, _, reply.usage, reply.timings))
         }
     }
