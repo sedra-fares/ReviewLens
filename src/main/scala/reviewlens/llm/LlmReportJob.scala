@@ -139,6 +139,9 @@ private[llm] final class LlmReportJob(feedback: FeedbackRepository, reports: Rep
     result match {
       case Right(save) => persist(scope, save)
       case Left(ApiFailure(error)) => defer(scope, error.getClass.getSimpleName)
+      case Left(InvalidReport(reason, batchNumber)) =>
+        val productId = scope.parentAsin.replaceAll("[\\p{Cc}\\p{Cf}]", "?")
+        defer(scope, s"InvalidReport product=$productId batch=$batchNumber reason=$reason")
       case Left(error) => defer(scope, error.getClass.getSimpleName)
     }
   }

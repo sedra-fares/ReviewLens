@@ -94,7 +94,22 @@ object ReportGeneratorTest {
     val limited = new ReportGenerator((_, _) => Left(LlmClient.RateLimited(Some(2))), model)
     assert(limited.generateProduct(product, snapshot, Vector(row), None) == Left(ApiFailure(LlmClient.RateLimited(Some(2)))))
     val invalid = new ReportGenerator((_, _) => Right(Completion(mapper.createObjectNode(), None)), model)
-    assert(invalid.generateProduct(product, snapshot, Vector(row), None).left.toOption.exists(_.isInstanceOf[InvalidReport]))
+    assert(invalid.generateProduct(product, snapshot, Vector(row), None) ==
+      Left(InvalidReport("Report must contain exactly the four required fields", 1)))
+
+    val rows = Vector.tabulate(3)(i => row.copy(feedbackId = s"batch-id-$i"))
+    val valid = mapper.readTree("""{"positive_summary":"","negative_summary":"","new_issues":[],
+      "recommendations":["Check the battery during normal use."]}""").asInstanceOf[ObjectNode]
+    var requests = 0
+    val laterInvalid = new ReportGenerator((_, _) => {
+      requests += 1
+      val response = if (requests < 3) valid else valid.deepCopy[ObjectNode]().set[ObjectNode](
+        "recommendations", mapper.createArrayNode())
+      Right(Completion(response, None))
+    }, model)
+    assert(laterInvalid.generateProduct(product, snapshot.copy(feedbackIds = rows.map(_.feedbackId).toSet),
+      rows, None, batchSize = 1) ==
+      Left(InvalidReport("Report requires one or two nonblank recommendations", 3)))
   }
 
   private def verifyProductBatches(): Unit = {

@@ -23,6 +23,7 @@ object ReportTest {
     for (input <- Vector(initial, increment)) {
       val messages = ReportPromptBuilder.build(input)
       assert(messages.head.content.contains("concise cumulative summaries"))
+      assert(messages.head.content.contains("Use each issue name only once"))
       val payload = mapper.readTree(messages.last.content)
       assert(payload.path("feedback").get(0).path("scope").asText() == "battery")
       assert(payload.path("feedback").get(0).path("text").asText() == "Stops charging.")
@@ -53,6 +54,20 @@ object ReportTest {
     val duplicate = report.deepCopy()
     duplicate.path("new_issues").get(0).asInstanceOf[ObjectNode].put("name", " overnight  DRAIN ")
     assert(ReportValidator.validate(duplicate, increment).isLeft)
+    val repeats = report.deepCopy()
+    val issues = repeats.withArray("new_issues")
+    issues.addObject().put("name", "Charging failure").put("description", "Exact duplicate name.")
+    issues.addObject().put("name", " CHARGING   failure ").put("description", "Case and spacing variant.")
+    issues.addObject().put("name", "Overnight drain").put("description", "Known issue.")
+    issues.addObject().put("name", " overnight  DRAIN ").put("description", "Repeated known issue.")
+    issues.addObject().put("name", "Loose cable").put("description", "The cable disconnects.")
+    assert(ReportValidator.validate(repeats, increment, omitKnownRepeats = true).toOption.get.newIssues ==
+      Vector(NewIssue("Charging failure", "The battery stopped charging."), NewIssue("Loose cable", "The cable disconnects.")))
+    assert(ReportValidator.validate(repeats, initial).isLeft)
+    val malformed = repeats.deepCopy()
+    malformed.withArray("new_issues").addObject().put("name", "Charging failure")
+    assert(ReportValidator.validate(malformed, increment, omitKnownRepeats = true) ==
+      Left("Each new issue requires a nonblank name and description"))
     println("PASS dashboard schema, prompt privacy, recommendation cardinality and duplicate issue checks")
   }
 }
