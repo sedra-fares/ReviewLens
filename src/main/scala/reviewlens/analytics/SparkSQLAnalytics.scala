@@ -64,31 +64,37 @@ object SparkSQLAnalytics {
       // Feature-specific feedback:
       // product + normalized feature + sentiment
       val featureSentimentByProduct =
-        feedbackDF
-          .filter(col("feedback_type") === "feature" && col("feedback_id").rlike("\\S") &&
-            col("parent_asin").rlike("\\S") && col("feature_normalized").rlike("\\S"))
+        FeedbackAnalyticsSupport
+          .featureFeedback(feedbackDF)
           .groupBy(
             "parent_asin",
             "feature_normalized",
-            "sentiment"
+            "sentiment_normalized"
           )
           .agg(
             count("feedback_id").alias("feedback_count")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
           )
           .orderBy(col("feedback_count").desc)
 
       // General feedback:
       // product + sentiment
       val generalSentimentByProduct =
-        feedbackDF
-          .filter(col("feedback_type") === "general" && col("feedback_id").rlike("\\S") &&
-            col("parent_asin").rlike("\\S"))
+        FeedbackAnalyticsSupport
+          .generalFeedback(feedbackDF)
           .groupBy(
             "parent_asin",
-            "sentiment"
+            "sentiment_normalized"
           )
           .agg(
             count("feedback_id").alias("feedback_count")
+          )
+          .withColumnRenamed(
+            "sentiment_normalized",
+            "sentiment"
           )
           .orderBy(col("feedback_count").desc)
 

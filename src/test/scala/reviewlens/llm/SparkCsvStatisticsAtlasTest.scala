@@ -1,10 +1,10 @@
 package reviewlens.llm
 
-import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import com.mongodb.event.{CommandListener, CommandStartedEvent}
 import org.mongodb.scala._
 import org.mongodb.scala.model.Filters
+import reviewlens.analytics.FeedbackSnapshot
 import reviewlens.llm.LlmModels._
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
@@ -29,28 +29,36 @@ object SparkCsvStatisticsAtlasTest {
   }
 
   private def verify(client: MongoClient, args: Array[String], scans: AtomicInteger): Unit = {
-    val collection = client.getDatabase("reviewlens")
-      .getCollection(sys.env.getOrElse("MONGODB_FEEDBACK_COLLECTION", "feedback"))
+    val collection = client.getDatabase(FeedbackSnapshot.database(sys.env))
+      .getCollection(FeedbackSnapshot.collection(sys.env))
     val started = System.nanoTime()
     val provider = await(SparkCsvStatistics.fromEnvironment(client, sys.env))
     println(f"Atlas Spark CSV startup verification took ${(System.nanoTime() - started) / 1e9}%.3f s")
     assert(scans.get() == 1)
     val product = args.headOption.getOrElse("B091JB6HQ7")
     val feature = args.lift(1).getOrElse("speakers")
-    for (scope <- Vector(FeatureScope(product, feature), GeneralScope(product))) {
+    val snapshot = provider(product)
+    for (scope <- Vector(FeatureScope(product, feature), GeneralScope(product), ProductScope(product))) {
       val filter = FeedbackRepository.scopeFilter(scope)
-      val probe = await(collection.find(Filters.and(filter, Filters.regex("feedback_id", "\\S")))
-        .projection(org.mongodb.scala.model.Projections.include("feedback_id")).first().head())
       val expected = Vector("positive", "negative", "neutral").map(label => await(collection.countDocuments(
         Filters.and(filter, Filters.regex("feedback_id", "\\S"), Filters.equal("sentiment", label))).toFuture()))
-      val actual = await(provider.verified(scope, Instant.now(), Set(probe.getString("feedback_id"))))
-      val expectedCounts = ReportStatistics(expected(0), expected(1), expected(2))
-      assert(actual.contains(expectedCounts))
-      assert(await(provider.verified(scope, Instant.now(), Set(probe.getString("feedback_id")))).contains(expectedCounts))
-      assert(await(provider.verified(scope, Instant.now(), Set("missing-statistics-test-id"))).isEmpty)
+      val actual = scope match {
+        case _: ProductScope => snapshot.statistics.total
+        case _: GeneralScope => snapshot.statistics.general
+        case FeatureScope(_, name) => snapshot.statistics.features.toMap.apply(name)
+      }
+      assert(actual == ReportStatistics(expected(0), expected(1), expected(2)))
       println(s"PASS Atlas Spark CSV reconciliation $scope counts=${expected.mkString(",")}")
     }
+    assert(snapshot.feedbackIds.size == snapshot.statistics.total.total)
+    val repository = FeedbackRepository.fromEnvironment(client)
+    val sample = await(repository.productSample(ProductScope(product), snapshot, snapshot.feedbackIds, 6))
+    assert(sample.nonEmpty && sample.size <= 6 && sample.map(_.feedbackId).distinct.size == sample.size)
+    assert(sample.forall(row => snapshot.feedbackIds(row.feedbackId) &&
+      row.text.codePointCount(0, row.text.length) <= 320))
+    assert(sample.exists(_.feature.isDefined) && sample.exists(_.feature.isEmpty))
+    println(s"PASS read-only product sample: ${sample.size} records")
     assert(scans.get() == 1)
-    println(s"Atlas fingerprint find commands=${scans.get()} across startup and six candidate checks")
+    println(s"Atlas fingerprint find commands=${scans.get()} during startup")
   }
 }

@@ -513,7 +513,7 @@ Different data entities are maintained in separate collections.
 | `review_windows` | Product-level historical rating aggregations | Implemented and tested |
 | `analytics` | Analytical results | Proposed |
 | `feature_reports` | Immutable, versioned reports and submitted feedback IDs by scope | Implemented |
-| `issues` | Scoped issues and unique supporting feedback IDs | Implemented |
+| `issues` | Historical product issues linked from the report version that first detected them | Implemented |
 
 #### Window Storage
 
@@ -555,13 +555,11 @@ Spark SQL results are intended to provide structured evidence for the dashboard 
 
 ### 4.10 Incremental LLM Reporting
 
-The standalone Scala job polls MongoDB independently of Spark streaming, event-time windows and NLP ingestion. It checks each product-feature or product-general scope for usable feedback IDs absent from committed report versions. Sequential passes resume at the next scope when a request limit is reached.
+The standalone Scala job produces versioned overall reports by product. It reuses the exact Spark feedback aggregates and selects a bounded sample of up to 100 feature opinions and general excerpts. It folds requests of up to ten records into one final version and commits only after all selected feedback has been submitted successfully. Reporting is independent of the NLP stream and event-time windows.
 
-For an eligible scope, the job reads previous report and issue context, asks the statistics provider for exact counts at a matching cutoff, generates a scoped report, validates references and commits the version and issue updates together. MongoDB retains the submitted feedback IDs. Failed requests and trimmed evidence remain pending. A manual one-pass mode can include singletons.
+The existing startup fingerprint scan collects verified feedback membership by product. Reports store that membership separately from the IDs actually submitted to Ollama. A later verified export can trigger a report from a sample of its newly available IDs. Report versions and newly detected issues commit atomically.
 
-**Integration status.** Discovery, execution and transactional persistence are implemented. Production generation consumes exact Spark CSV feedback sentiment counts after historical ingestion finishes. A source fingerprint binds the completed export to the stable collection and is checked once at reporting startup. Feedback writers must stay stopped throughout reporting. Commands, demonstration defaults, limits and restart behavior are in the [reporting guide](llm_reporting.md#standalone-reporting-job).
-
-Each report version records `new_issue_ids` atomically with its issue inserts. The dashboard resolves those IDs from the latest report for the selected product and normalized feature. General product feedback uses a null feature. Empty arrays display no new issues and MongoDB retains historical issue records.
+The dashboard resolves `new_issue_ids` from the latest overall report for a product. Overall reports use a null `feature_normalized` and carry `analyzed_feedback_ids`. Feature-level analytics remain available separately. See the [reporting workflow](llm_reporting.md).
 
 ### 4.11 Dashboard
 

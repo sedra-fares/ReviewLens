@@ -10,7 +10,7 @@ val sparkNlpArtifact =
 libraryDependencies ++= Seq(
   "org.apache.spark" %% "spark-sql" % "4.2.0",
   "org.apache.spark" %% "spark-sql-kafka-0-10" % "4.2.0",
-  "org.apache.spark" %% "spark-mllib" % "4.2.0" % Provided,
+  "org.apache.spark" %% "spark-mllib" % "4.2.0",
 
   "com.johnsnowlabs.nlp" %% sparkNlpArtifact % "7.0.1",
   "org.jsoup" % "jsoup" % "1.24.1",

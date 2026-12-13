@@ -13,7 +13,11 @@ private[reviewlens] object FeedbackSnapshot {
   val DefaultOutput = "data/analytics/spark_sql_feedback_results"
   val Manifest = "_reviewlens_feedback_snapshot"
 
-  def database(env: Map[String, String]): String = env.getOrElse("MONGODB_DATABASE", "reviewlens")
+  def database(env: Map[String, String]): String = {
+    val name = env.getOrElse("MONGODB_DATABASE", "reviewlens").trim
+    require(name.nonEmpty, "MONGODB_DATABASE must not be blank")
+    name
+  }
   def collection(env: Map[String, String]): String = {
     val name = env.getOrElse("MONGODB_FEEDBACK_COLLECTION", "feedback").trim
     require(name.nonEmpty, "MONGODB_FEEDBACK_COLLECTION must not be blank")
@@ -21,7 +25,7 @@ private[reviewlens] object FeedbackSnapshot {
   }
 
   // Stream in MongoDB's indexed ID order and include fields that affect statistics or evidence.
-  def fingerprint(client: MongoClient, env: Map[String, String])(implicit ec: ExecutionContext): Future[String] = {
+  def fingerprint(client: MongoClient, env: Map[String, String], observe: org.mongodb.scala.bson.Document => Unit = _ => ())(implicit ec: ExecutionContext): Future[String] = {
     val source = client.getDatabase(database(env)).getCollection(collection(env))
       .withReadPreference(com.mongodb.ReadPreference.primary()).withReadConcern(com.mongodb.ReadConcern.MAJORITY)
     val digest = MessageDigest.getInstance("SHA-256")
@@ -29,6 +33,7 @@ private[reviewlens] object FeedbackSnapshot {
     source.find().sort(Sorts.ascending("_id")).projection(Projections.include("_id", "feedback_id",
       "parent_asin", "feature_normalized", "feedback_type", "sentiment", "opinion", "source_text", "event_timestamp"))
       .maxTime(60, TimeUnit.SECONDS).foldLeft(digest) { (hash, row) =>
+        observe(row)
         val bytes = row.toJson().getBytes(UTF_8)
         hash.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
         hash.update(bytes)

@@ -1,11 +1,9 @@
 package reviewlens.llm
 
 import java.nio.file.{Files, Path}
-import java.time.Instant
 import com.univocity.parsers.csv.{CsvParser, CsvParserSettings, UnescapedQuoteHandling}
 import org.mongodb.scala._
-import org.mongodb.scala.model.{Filters, Projections}
-import java.util.concurrent.TimeUnit
+import org.mongodb.scala.bson.BsonString
 import reviewlens.analytics.FeedbackSnapshot
 import reviewlens.llm.LlmModels._
 import scala.collection.mutable
@@ -17,21 +15,28 @@ import scala.util.control.NonFatal
 private[llm] object SparkCsvStatistics {
   final class StartupFailure(message: String) extends IllegalStateException(message)
 
-  def fromEnvironment(client: MongoClient, env: Map[String, String])(implicit ec: ExecutionContext): Future[ScopedStatisticsProvider] = {
-    require(FeedbackSnapshot.database(env) == "reviewlens", "Reporting requires MONGODB_DATABASE=reviewlens")
-    val feedback = client.getDatabase("reviewlens").getCollection(FeedbackSnapshot.collection(env))
-      .withReadPreference(com.mongodb.ReadPreference.primary()).withReadConcern(com.mongodb.ReadConcern.MAJORITY)
+  def fromEnvironment(client: MongoClient, env: Map[String, String])(implicit ec: ExecutionContext): Future[Map[String, ProductSnapshot]] = {
+    val membership = mutable.Map.empty[String, mutable.Set[String]]
+    def observe(row: org.mongodb.scala.bson.Document): Unit = {
+      def value(field: String): Option[String] =
+        row.get[BsonString](field).map(_.getValue).filterNot(_.isBlank)
+      val kind = value("feedback_type")
+      if (kind.contains("general") || (kind.contains("feature") && value("feature_normalized").nonEmpty)) {
+        for (product <- value("parent_asin"); id <- value("feedback_id")) {
+          require(value("sentiment").exists(Set("positive", "negative", "neutral")),
+            "Feedback sentiment must use a canonical label")
+          val ids = membership.getOrElseUpdate(product, mutable.Set.empty)
+          require(id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 64 && ids.size < 100000 && ids.add(id), "Invalid or oversized product snapshot membership")
+        }
+      }
+    }
     load(Path.of(env.getOrElse("SPARKSQL_OUTPUT_PATH", FeedbackSnapshot.DefaultOutput)),
-      () => FeedbackSnapshot.fingerprint(client, env), (scope, ids) => {
-        val filter = Filters.and(FeedbackRepository.unprocessedFilter(scope, ids),
-          Filters.in("sentiment", "positive", "negative", "neutral"))
-        feedback.find(filter).projection(Projections.fields(Projections.include("feedback_id"), Projections.excludeId())).limit(ids.size)
-          .maxTime(10, TimeUnit.SECONDS).toFuture().map(rows => rows.map(_.getString("feedback_id")).toSet == ids)
-      })
+      () => FeedbackSnapshot.fingerprint(client, env, observe),
+      () => membership.iterator.map { case (product, ids) => product -> ids.toSet }.toMap)
   }
 
   def load(root: Path, fingerprint: () => Future[String],
-           contains: (ReportScope, Set[String]) => Future[Boolean])(implicit ec: ExecutionContext): Future[ScopedStatisticsProvider] =
+           membership: () => Map[String, Set[String]])(implicit ec: ExecutionContext): Future[Map[String, ProductSnapshot]] =
     Future(blocking(read(root))).recoverWith {
       case NonFatal(_) => Future.failed(new StartupFailure("Spark CSV export is missing, incomplete, or invalid. Rerun Spark SQL."))
     }.flatMap { case (expected, counts) =>
@@ -40,15 +45,19 @@ private[llm] object SparkCsvStatistics {
       }.map { actual =>
         if (actual != expected) throw new StartupFailure("Spark CSV export is stale. Rerun Spark SQL before reporting.")
         // The historical workflow keeps writers stopped. Reuse these immutable counts for this job.
-        new ScopedStatisticsProvider {
-          override def verified(scope: ReportScope, cutoff: Instant, ids: Set[String]): Future[Option[ReportStatistics]] =
-            counts.get(scope) match {
-              case Some(stats) if ids.nonEmpty && ids.size <= FeedbackRepository.MaxEvidence && !ids.exists(_.isBlank) =>
-                Future.unit.flatMap(_ => contains(scope, ids)).map(Option.when(_)(stats))
-                  .recover { case NonFatal(_) => None }
-              case _ => Future.successful(None)
-            }
+        val idsByProduct = membership()
+        val productSnapshots = counts.toVector.groupBy(_._1.parentAsin).map { case (product, scopes) =>
+          val zero = ReportStatistics(0, 0, 0)
+          val total = scopes.map(_._2).foldLeft(zero)(_ + _)
+          val general = counts.getOrElse(GeneralScope(product), zero)
+          val features = scopes.collect { case (FeatureScope(_, feature), stats) => feature -> stats }
+          val ids = idsByProduct.getOrElse(product, Set.empty[String])
+          product -> ProductSnapshot(ProductStatistics(total, general, features), ids)
         }
+        if (idsByProduct.keySet != productSnapshots.keySet ||
+            productSnapshots.values.exists(s => s.statistics.total.total != s.feedbackIds.size))
+          throw new StartupFailure("Spark totals and feedback snapshot membership differ. Rerun Spark SQL.")
+        productSnapshots
       }
     }
 

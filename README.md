@@ -64,7 +64,7 @@ Incremental LLM Reports
 |
 Streamlit Dashboard
 
-The integrated ingestion path runs through MongoDB Atlas. The analytics, reporting, and dashboard stages show the intended downstream architecture.
+The integrated ingestion path runs through MongoDB Atlas. Spark SQL exports exact feedback counts. The local Ollama job uses them to generate versioned overall product reports. The Streamlit dashboard is a downstream consumer.
 
 ## Technology Stack
 
@@ -76,7 +76,7 @@ The integrated ingestion path runs through MongoDB Atlas. The analytics, reporti
 | NLP | T5, Amazon DistilBERT |
 | Probabilistic analytics | Count-Min Sketch, HyperLogLog |
 | Database | MongoDB Atlas |
-| Reporting | Large Language Models |
+| Reporting | Local Ollama with Qwen 3.5 4B |
 | Dashboard | Streamlit |
 | Infrastructure | Docker Compose |
 | Development | Scala 2.13.18, sbt 1.11.7 |
@@ -183,12 +183,22 @@ The consumer independently reads Kafka reviews and stores historical rating dist
 
 See [Event-Time Streaming Documentation](tasks/event_time_streaming.md) for configuration, experiments and performance results.
 
+### Overall product reporting
+
+After NLP ingestion, stop feedback writers, export the exact Spark SQL feedback counts, then run the local Ollama reporting job. Keep writers stopped through reporting. Configure the same MongoDB source and `SPARKSQL_OUTPUT_PATH` for both commands.
+
+```sh
+sbt 'runMain reviewlens.analytics.SparkSQLAnalytics'
+sbt 'runMain reviewlens.llm.LlmReportJob --once'
+```
+
+Reports use one representative sample per product snapshot, processed in sequential batches and published as one final version. See the [reporting guide](docs/llm_reporting.md) for configuration, dashboard queries, and isolated tests.
+
 ### In Progress and Next Steps
 
 - Product catalog storage.
 - Spark SQL and batch analytics.
 - Count-Min Sketch and HyperLogLog evaluation.
-- Incremental LLM reporting.
 - Streamlit dashboard.
 - End-to-end performance evaluation.
 

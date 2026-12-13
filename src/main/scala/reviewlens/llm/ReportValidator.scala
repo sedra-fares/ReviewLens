@@ -7,80 +7,40 @@ import reviewlens.llm.LlmModels.ReportOutput._
 import scala.jdk.CollectionConverters._
 
 object ReportValidator {
-  def validate(response: JsonNode, input: ReportInput): Either[String, ReportOutput] = {
-    val allowedEvidence = input.evidence.iterator.map(_.feedbackId).toSet
-    val allowedIssues = input.existingIssues.iterator.map(_.issueId).toSet
-    val existingNames = input.existingIssues.iterator.map(issue => issueName(issue.name)).toSet
-    val hasPreviousSummary = input match {
-      case IncrementalReport(_, _, _, previous) =>
-        !previous.positiveSummary.isBlank || !previous.negativeSummary.isBlank
-      case _: InitialReport => false
-    }
+  def validate(response: JsonNode, input: ReportInput, omitKnownRepeats: Boolean = false): Either[String, ReportOutput] = {
+    if (!fields(response, positiveSummaryField, negativeSummaryField, newIssuesField, recommendationsField))
+      return Left("Report must contain exactly the four required fields")
+    val positive = response.path(positiveSummaryField)
+    val negative = response.path(negativeSummaryField)
+    if (!positive.isTextual || !negative.isTextual) return Left("Summaries must be strings")
 
-    def references(node: JsonNode, path: String): Either[String, Vector[String]] =
-      array(node, path)((value, at) => string(value, at, nonBlank = true)).flatMap { ids =>
-        if (ids.isEmpty) Left(s"$path must contain supporting evidence")
-        else if (ids.distinct.size != ids.size) Left(s"$path contains duplicate evidence references")
-        else if (!ids.forall(allowedEvidence)) Left(s"$path contains an unknown feedback ID")
-        else Right(ids)
-      }
+    val issues = response.path(newIssuesField)
+    if (!issues.isArray) return Left("new_issues must be an array")
+    val items = issues.elements().asScala.toVector
+    if (!items.forall(item => fields(item, nameField, descriptionField) &&
+        nonblank(item.path(nameField)) && nonblank(item.path(descriptionField))))
+      return Left("Each new issue requires a nonblank name and description")
+    val names = items.map(item => normalize(item.path(nameField).textValue()))
+    val known = input.existingIssues.iterator.map(issue => normalize(issue.name)).toSet
+    if (names.distinct.size != names.size || (!omitKnownRepeats && names.exists(known)))
+      return Left("New issue names must be distinct from one another and known issues")
 
-    for {
-      _ <- fields(response, "report", positiveSummaryField, negativeSummaryField,
-        existingIssuesField, newIssuesField, recommendationsField)
-      positive <- string(response.path(positiveSummaryField), positiveSummaryField)
-      negative <- string(response.path(negativeSummaryField), negativeSummaryField)
-      existing <- array(response.path(existingIssuesField), existingIssuesField) { (node, path) =>
-        for {
-          _ <- fields(node, path, issueIdField, evidenceIdsField)
-          id <- string(node.path(issueIdField), s"$path.$issueIdField", nonBlank = true)
-          _ <- Either.cond(allowedIssues(id), (), s"$path contains an unknown existing issue ID")
-          ids <- references(node.path(evidenceIdsField), s"$path.$evidenceIdsField")
-        } yield ExistingIssueUpdate(id, ids)
-      }
-      _ <- Either.cond(existing.map(_.issueId).distinct.size == existing.size, (),
-        "existing_issues contains duplicate issue IDs")
-      fresh <- array(response.path(newIssuesField), newIssuesField) { (node, path) =>
-        for {
-          _ <- fields(node, path, nameField, descriptionField, evidenceIdsField)
-          name <- string(node.path(nameField), s"$path.$nameField", nonBlank = true)
-          _ <- Either.cond(!existingNames(issueName(name)), (), s"$path repeats the name of an existing issue")
-          description <- string(node.path(descriptionField), s"$path.$descriptionField", nonBlank = true)
-          ids <- references(node.path(evidenceIdsField), s"$path.$evidenceIdsField")
-        } yield NewIssue(name, description, ids)
-      }
-      _ <- Either.cond(fresh.map(issue => issueName(issue.name)).distinct.size == fresh.size, (),
-        "new_issues contains duplicate issue names")
-      recommendations <- array(response.path(recommendationsField), recommendationsField) { (node, path) =>
-        string(node, path, nonBlank = true)
-      }
-      _ <- Either.cond(
-        !positive.isBlank || !negative.isBlank || existing.nonEmpty || fresh.nonEmpty || recommendations.nonEmpty ||
-          (!hasPreviousSummary && !input.evidence.exists(item => item.sentiment == Positive || item.sentiment == Negative)),
-        (), "report is empty despite supplied findings")
-    } yield ReportOutput(positive, negative, existing, fresh, recommendations)
+    val recommendations = response.path(recommendationsField)
+    if (!recommendations.isArray || recommendations.size() < 1 || recommendations.size() > 2 ||
+        !recommendations.elements().asScala.forall(nonblank))
+      return Left("Report requires one or two nonblank recommendations")
+
+    Right(ReportOutput(positive.textValue(), negative.textValue(), items.zip(names).collect {
+      case (item, normalized) if !known(normalized) =>
+        NewIssue(item.path(nameField).textValue(), item.path(descriptionField).textValue())
+    },
+      recommendations.elements().asScala.map(_.textValue()).toVector))
   }
 
-  private def fields(node: JsonNode, path: String, required: String*): Either[String, Unit] =
-    Either.cond(node != null && node.isObject && node.fieldNames().asScala.toSet == required.toSet,
-      (), s"$path must be an object with exactly the required fields")
+  private def fields(node: JsonNode, expected: String*): Boolean =
+    node != null && node.isObject && node.fieldNames().asScala.toSet == expected.toSet
 
-  private def string(node: JsonNode, path: String, nonBlank: Boolean = false): Either[String, String] =
-    if (!node.isTextual) Left(s"$path must be a string")
-    else if (nonBlank && node.textValue().isBlank) Left(s"$path must not be blank")
-    else Right(node.textValue())
+  private def nonblank(node: JsonNode): Boolean = node.isTextual && !node.textValue().isBlank
 
-  private def array[A](node: JsonNode, path: String)(
-      read: (JsonNode, String) => Either[String, A]): Either[String, Vector[A]] =
-    if (!node.isArray) Left(s"$path must be an array")
-    else node.elements().asScala.zipWithIndex.foldLeft[Either[String, Vector[A]]](Right(Vector.empty)) {
-      case (result, (item, index)) =>
-        for {
-          items <- result
-          value <- read(item, s"$path[$index]")
-        } yield items :+ value
-    }
-
-  private def issueName(name: String): String =
-    name.replaceAll("(?U)\\s+", " ").strip().toLowerCase(Locale.ROOT)
+  private def normalize(name: String): String = name.strip().replaceAll("(?U)\\s+", " ").toLowerCase(Locale.ROOT)
 }
