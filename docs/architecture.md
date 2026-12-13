@@ -144,7 +144,7 @@ Prepared Reviews -> Python Producer -> Kafka
                                         |
                           LLM + Previous Reports
                                         |
-                             MongoDB reports
+                             MongoDB feature_reports + issues
                                         |
                             Streamlit Dashboard
 ```
@@ -512,7 +512,8 @@ Different data entities are maintained in separate collections.
 | `feedback` | Structured NLP feedback | Implemented and tested |
 | `review_windows` | Product-level historical rating aggregations | Implemented and tested |
 | `analytics` | Analytical results | Proposed |
-| `reports` | Versioned LLM-generated reports | Proposed |
+| `feature_reports` | Immutable, versioned reports and submitted feedback IDs by scope | Implemented |
+| `issues` | Historical product issues linked from the report version that first detected them | Implemented |
 
 #### Window Storage
 
@@ -554,34 +555,11 @@ Spark SQL results are intended to provide structured evidence for the dashboard 
 
 ### 4.10 Incremental LLM Reporting
 
-The LLM reporting component generates structured product-level summaries using analytical results and extracted customer feedback.
+The standalone Scala job produces versioned overall reports by product. It reuses the exact Spark feedback aggregates and selects a bounded sample of up to 100 feature opinions and general excerpts. It folds requests of up to ten records into one final version and commits only after all selected feedback has been submitted successfully. Reporting is independent of the NLP stream and event-time windows.
 
-The intended reporting workflow is:
+The existing startup fingerprint scan collects verified feedback membership by product. Reports store that membership separately from the IDs actually submitted to Ollama. A later verified export can trigger a report from a sample of its newly available IDs. Report versions and newly detected issues commit atomically.
 
-1. Retrieve the latest product analytics.
-2. Retrieve relevant structured customer feedback.
-3. Identify frequently discussed features and complaints.
-4. Retrieve the previous report for the same product, when available.
-5. Compare current evidence with historical findings.
-6. Identify newly observed or changing feedback patterns.
-7. Generate an updated product report.
-8. Store the report as a new version.
-
-Reports may include:
-
-- Overall customer feedback summary.
-- Frequently discussed product features.
-- Main product strengths.
-- Main customer complaints.
-- Feature-level sentiment patterns.
-- Changes compared with previous reporting periods.
-- Potential emerging issues supported by customer feedback.
-
-Historical report versions allow the system to track changes in customer opinions over time.
-
-The LLM summarizes and interprets analytical evidence rather than replacing Spark calculations.
-
-**Status:** Planned.
+The dashboard resolves `new_issue_ids` from the latest overall report for a product. Overall reports use a null `feature_normalized` and carry `analyzed_feedback_ids`. Feature-level analytics remain available separately. See the [reporting workflow](llm_reporting.md).
 
 ### 4.11 Dashboard
 
@@ -655,7 +633,7 @@ MongoDB reviews + normalized feedback + review_windows
                          |
                 Analytical Results
                          |
-          LLM + Previous Reports -> MongoDB reports
+          LLM + Previous Reports -> MongoDB feature_reports + issues
                          |
                   Streamlit Dashboard
 ```
@@ -1070,11 +1048,11 @@ All clean runs passed aggregate count, uniqueness and rating consistency checks.
 | Watermarking | Implemented and tested |
 | Window persistence | Implemented and tested |
 | Event-time component performance evaluation | Completed |
-| Spark SQL analytics | Implementation available; integration pending |
+| Spark SQL analytics | Exact feedback CSV exports wired to reporting |
 | Count-Min Sketch | Implementation available; integration pending |
 | HyperLogLog | Implementation available; integration pending |
 | Probabilistic evaluation | Pending complete validation |
-| Incremental LLM reporting | Pending |
+| Incremental LLM reporting | Periodic and manual execution use verified Spark CSV exports |
 | Dashboard integration | Pending |
 | Full-dataset performance evaluation | Pending |
 
