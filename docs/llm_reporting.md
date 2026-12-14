@@ -5,8 +5,8 @@ ReviewLens produces one logical report per `parent_asin` and keeps each version.
 ## Run order
 
 1. Finish NLP ingestion and stop all feedback writers. Keep them stopped throughout the Spark export and reporting run.
-2. Export the existing Spark SQL analytics.
-3. Start the reporting job with the same MongoDB settings and local `SPARKSQL_OUTPUT_PATH`.
+2. Export the existing Spark SQL analytics and wait for `Spark SQL GridFS snapshot published`.
+3. Start the reporting job with the same MongoDB settings.
 
 ```sh
 export LLM_BASE_URL=http://localhost:11434
@@ -26,18 +26,20 @@ Export `MONGODB_URI` first. The reporting database and feedback collection defau
 | `LLM_MODEL` | `qwen3.5:4b-q4_K_M` |
 | `LLM_TIMEOUT_SECONDS` | 120 |
 | `LLM_REPORT_INTERVAL_SECONDS` | 60 seconds after each pass |
-| `LLM_MIN_NEW_FEEDBACK` | 2 new records per product |
+| `LLM_MIN_NEW_FEEDBACK` | 100 new records per product, for both initial and incremental reports |
 | `LLM_MAX_PRODUCT_SAMPLE` | 100 selected records per product snapshot, configurable from 1 to 100 |
 | `LLM_MAX_EVIDENCE_RECORDS` | 10 records per request. Configurable from 1 to 10 |
 | `LLM_CONTEXT_SIZE` | 4,096 tokens. Shared by Ollama and the conservative preflight, which reserves 256 for the template and 768 for completion. |
 | `LLM_MAX_REQUEST_BYTES` | 5,000 serialized UTF-8 bytes |
-| `SPARKSQL_OUTPUT_PATH` | `data/analytics/spark_sql_feedback_results` |
+| `SPARKSQL_OUTPUT_PATH` | Spark SQL export path only, defaults to `data/analytics/spark_sql_feedback_results` |
 
 For larger cumulative product reports, set `LLM_CONTEXT_SIZE=8192` and `LLM_MAX_REQUEST_BYTES=8000` together. The preflight still counts each message byte as one token. If required history will not fit, the job defers the product with its history and pending feedback intact.
 
 ## Exact counts and sample selection
 
-The job loads `feature_sentiment_by_product` and `general_sentiment_by_product` once. It sums the exact sentiment counts per product and uses the existing feature counts to rank discussion volume and negative feedback. It collects product feedback ID membership during the existing startup fingerprint scan and checks that every product total matches its membership size. There is no additional full collection read. Invalid or stale exports prevent startup.
+Spark SQL publishes reporting snapshots in the `spark_sql_snapshots` GridFS bucket in the configured reporting database. All five CSV output groups carry one snapshot ID. Spark uploads the fingerprint manifest last, after rechecking feedback. The manifest records each part's object ID, group, length, and SHA-256 checksum. A failed upload can leave parts without a manifest. Prior complete snapshots remain available, and the existing dashboard publication stays in the default GridFS bucket.
+
+The job loads the latest manifest and validates all referenced parts. It parses `feature_sentiment_by_product` and `general_sentiment_by_product` once, sums exact sentiment counts per product, and uses the feature counts to rank discussion volume and negative feedback. It collects product feedback ID membership in one startup fingerprint scan and checks that each product total matches its membership size. A missing, incomplete, invalid, or stale snapshot prevents startup. The reporting job reads exclusively from GridFS for analytics statistics.
 
 For each product, the job considers the newly available IDs from the verified snapshot. Bounded MongoDB reads take deterministic newest-first candidates across positive and negative sentiment, general feedback, the two most discussed features, the two features with the most negative feedback, and neutral feedback. It sanitizes candidates, interleaves the ranked lanes, and removes duplicate IDs before selecting the complete sample. Lanes page when unusable text prevents reaching their target. It includes all usable records when there are fewer than the configured sample limit. The prompt labels feature opinions by their normalized feature name and general excerpts as general feedback. The model sees exact overall counts, general counts, and a short list of relevant feature counts separately from the sampled qualitative text. Application-owned IDs are absent from the prompt.
 
@@ -96,9 +98,16 @@ The audit establishes structural correctness and reproduces all 50 current order
 
 The local historical orchestrator at `scripts/run-historical.sh` is specific to the verified 1,000-review starting boundary. It preserves the existing Spark checkpoint and requires a complete drain before Spark SQL runs. Use the standalone reporting command above for reporting-only checks or recovery on a completed historical snapshot.
 
+## Runner compatibility follow-up
+
+- **Historical runner** (`scripts/run-historical.sh`). Replace the local manifest freshness check with verification of the complete `spark_sql_snapshots` snapshot published by that run. Keep the existing spool, checkpoint, and drain checks.
+- **Demo runner** (`scripts/demo_runner.py` on `shell-script`). Use the same run-specific GridFS snapshot verification before one-shot reporting. Keep its dashboard analytics publication checks and `--skip-llm` behavior. Its existing non-deleting-publisher safeguard still requires compatible dashboard analytics publishers.
+
+Both runners should confirm the publishing job succeeded and identify the new snapshot by its published ID. Keep the feedback writers stopped as documented above. The reporting job independently validates the snapshot against MongoDB feedback at startup.
+
 ## Verification
 
-Run the mocked reporting regression, including cumulative multi-batch generation, with `Test / runMain reviewlens.llm.ReportGeneratorTest`. Against a stable demo database and its completed Spark export, `Test / runMain reviewlens.llm.SparkCsvStatisticsAtlasTest` checks exact counts and representative sampling using one startup fingerprint scan. Both commands use the same sbt setup shown below. `LlmReportJobAtlasTest` simulates two historical product snapshots in isolated collections. With the demo Spark export loaded, `OllamaReportEndToEndTest` reads the real source and writes only to UUID-named test report and issue collections, which it removes afterward.
+Run the offline GridFS snapshot regression with `Test / runMain reviewlens.llm.SparkGridFSStatisticsTest` and the mocked multi-batch generation regression with `Test / runMain reviewlens.llm.ReportGeneratorTest`. Against a stable demo database with an already published GridFS snapshot, `Test / runMain reviewlens.llm.SparkCsvStatisticsAtlasTest` checks GridFS counts and representative sampling using one startup fingerprint scan. `LlmReportJobAtlasTest` simulates two historical product snapshots in isolated collections. With a demo GridFS snapshot published, `OllamaReportEndToEndTest` calls Ollama and writes to UUID-named test report and issue collections, which it removes afterward.
 
 ```sh
 sbt -Dreviewlens.nlp.artifact=spark-nlp-silicon 'Test / runMain reviewlens.llm.OllamaReportEndToEndTest'

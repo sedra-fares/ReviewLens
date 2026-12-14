@@ -36,7 +36,7 @@ object LlmReportJob {
     def number(key: String, default: Int, max: Int = Int.MaxValue): Int =
       env.get(key).fold(default)(_.trim.toIntOption.filter(n => n > 0 && n <= max)
         .getOrElse(throw new IllegalArgumentException(s"$key must be between 1 and $max")))
-    Settings(number("LLM_REPORT_INTERVAL_SECONDS", 60), number("LLM_MIN_NEW_FEEDBACK", 2, 100000),
+    Settings(number("LLM_REPORT_INTERVAL_SECONDS", 60), number("LLM_MIN_NEW_FEEDBACK", 100, 100000),
       number("LLM_MAX_PRODUCT_SAMPLE", 100, 100))
   }
 
@@ -52,8 +52,8 @@ object LlmReportJob {
     val clock = Clock.systemUTC()
     try Using.resource(MongoClient(uri)) { mongo =>
       val started = System.nanoTime()
-      val statistics = Await.result(SparkCsvStatistics.fromEnvironment(mongo, sys.env), 90.seconds)
-      println(f"Verified Spark CSV statistics at startup in ${(System.nanoTime() - started) / 1e9}%.3f s")
+      val statistics = Await.result(SparkGridFSStatistics.fromEnvironment(mongo, sys.env), 90.seconds)
+      println(f"Verified Spark SQL GridFS statistics at startup in ${(System.nanoTime() - started) / 1e9}%.3f s")
       val feedback = FeedbackRepository.fromEnvironment(mongo)
       val reports = ReportRepository(mongo)
       require(!Await.result(reports.hasLegacyReports(), 30.seconds),
@@ -61,7 +61,7 @@ object LlmReportJob {
       Await.result(reports.initialize(), Duration.Inf)
       val generator = ReportGenerator(llm)
       val job = new LlmReportJob(feedback, reports, generator, statistics, config, clock)
-      println("Reporting started with Spark CSV statistics")
+      println("Reporting started with Spark SQL GridFS statistics")
       do {
         val summary = job.runOnce(small)
         if (once && summary.incomplete) throw IncompleteRun
@@ -69,7 +69,7 @@ object LlmReportJob {
       } while (!once)
     } catch {
       case IncompleteRun => throw IncompleteRun
-      case error: SparkCsvStatistics.StartupFailure => throw error
+      case error: SparkGridFSStatistics.StartupFailure => throw error
       case error: IllegalArgumentException if error.getMessage.contains("migration decision") => throw error
       case NonFatal(error) => throw new IllegalStateException(s"Reporting stopped (${error.getClass.getSimpleName})")
     }
