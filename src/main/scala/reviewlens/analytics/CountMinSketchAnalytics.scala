@@ -198,7 +198,7 @@ object CountMinSketchAnalytics {
       println("===== CMS Evaluation Metrics =====")
       evaluationDF.show(truncate = false)
 
-      // Save results
+      // Save results locally
       cmsResultsDF.write
         .mode("overwrite")
         .option("header", "true")
@@ -210,8 +210,23 @@ object CountMinSketchAnalytics {
         .csv(s"$outputPath/evaluation_metrics")
 
       println(
-        s"CMS feedback analytics saved to: $outputPath"
+        s"CMS feedback analytics saved locally to: $outputPath"
       )
+
+      // Upload results to MongoDB GridFS
+      GridFSAnalyticsWriter.uploadCsvDirectory(
+        outputPath,
+        "cms_feedback_results"
+      )
+      // Upload CMS Reviews results and evaluation metrics
+      GridFSAnalyticsWriter.uploadCsvDirectory(
+        "data/analytics/cms_results",
+        "cms_results"
+      )
+
+      println("CMS Reviews analytics uploaded to MongoDB GridFS")
+
+      println("CMS analytics uploaded to MongoDB GridFS")
 
     } finally {
       spark.stop()
