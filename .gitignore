@@ -50,4 +50,4 @@ project/project/
 .streamlit/secrets.toml
 
 
-/dashboard
+dashboard/*
