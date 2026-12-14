@@ -198,8 +198,22 @@ object HLLAnalytics {
         )
 
       println(
-        s"HLL feedback analytics saved to: $outputPath"
+        s"HLL feedback analytics saved locally to: $outputPath"
       )
+
+      // Upload feature feedback results and evaluation metrics
+      GridFSAnalyticsWriter.uploadCsvDirectory(
+        s"$outputPath/feature_feedback",
+        "hll_feature_feedback"
+      )
+
+      // Upload general feedback results and evaluation metrics
+      GridFSAnalyticsWriter.uploadCsvDirectory(
+        s"$outputPath/general_feedback",
+        "hll_general_feedback"
+      )
+
+      println("HLL analytics uploaded to MongoDB GridFS")
 
     } finally {
       spark.stop()

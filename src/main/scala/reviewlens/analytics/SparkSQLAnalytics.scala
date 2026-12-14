@@ -167,6 +167,35 @@ object SparkSQLAnalytics {
         Files.move(staged, manifest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
       } finally Files.deleteIfExists(staged)
       feedbackDF.unpersist()
+    // Upload Spark SQL analytics to MongoDB GridFS
+    GridFSAnalyticsWriter.uploadCsvDirectory(
+      s"$outputPath/total_feedback",
+      "sparksql_total_feedback"
+    )
+
+    GridFSAnalyticsWriter.uploadCsvDirectory(
+      s"$outputPath/overall_sentiment",
+      "sparksql_overall_sentiment"
+    )
+
+    GridFSAnalyticsWriter.uploadCsvDirectory(
+      s"$outputPath/feature_sentiment_by_product",
+      "sparksql_feature_sentiment_by_product"
+    )
+
+    GridFSAnalyticsWriter.uploadCsvDirectory(
+      s"$outputPath/general_sentiment_by_product",
+      "sparksql_general_sentiment_by_product"
+    )
+
+    GridFSAnalyticsWriter.uploadCsvDirectory(
+      s"$outputPath/feedback_type_counts",
+      "sparksql_feedback_type_counts"
+    )
+
+    println("Spark SQL analytics uploaded to MongoDB GridFS")
+
+    feedbackDF.unpersist()
 
     } finally {
       spark.stop()
