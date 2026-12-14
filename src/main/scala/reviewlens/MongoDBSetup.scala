@@ -20,7 +20,7 @@ object MongoDBSetup {
     mongoClient.getDatabase("reviewlens")
 
   val reviewsCollection: MongoCollection[Document] =
-    database.getCollection("reviews")
+    database.getCollection("feedback")
 
   def main(args: Array[String]): Unit = {
 
