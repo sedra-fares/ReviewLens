@@ -185,7 +185,7 @@ See [Event-Time Streaming Documentation](tasks/event_time_streaming.md) for conf
 
 ### Overall product reporting
 
-After NLP ingestion, stop feedback writers, export the exact Spark SQL feedback counts, then run the local Ollama reporting job. Keep writers stopped through reporting. Configure the same MongoDB source and `SPARKSQL_OUTPUT_PATH` for both commands.
+After NLP ingestion, stop feedback writers, publish the exact Spark SQL feedback counts to MongoDB GridFS, then run the local Ollama reporting job. Keep writers stopped through reporting and use the same MongoDB source for both commands. `SPARKSQL_OUTPUT_PATH` applies only to the Spark export. The reporting job reads its statistics from GridFS.
 
 ```sh
 sbt 'runMain reviewlens.analytics.SparkSQLAnalytics'
