@@ -1,242 +1,94 @@
 # ReviewLens
 
-AI-powered customer feedback intelligence platform for analyzing product reviews, extracting feature-level sentiment, identifying recurring complaints, and discovering emerging customer feedback patterns.
+ReviewLens turns Amazon customer reviews into product and feature insights. It combines Kafka replay, Spark Structured Streaming, local NLP, exact and approximate Spark analytics, and local Ollama reporting. The Streamlit dashboard presents stored results from shared MongoDB Atlas.
 
-## Project Overview
-
-ReviewLens combines Big Data technologies, Natural Language Processing (NLP), probabilistic data structures, and Large Language Models (LLMs) to transform customer reviews into actionable product insights.
-
-The system supports the following analytical hierarchy:
+## Architecture
 
 ```text
-Brand → Product Type → Product → Feature → Customer Opinions
+Amazon Electronics metadata and reviews → Scala/Spark preparation → local JSONL
+                                                        reviews → Python → Kafka
+                                                                           ├─ KafkaStreamConsumer → local NLP → Atlas reviews + feedback
+                                                                           └─ EventTimeStream → Atlas review_windows
+Atlas feedback → Spark SQL / CMS / HLL → Atlas GridFS dashboard artifacts
+Spark SQL → immutable GridFS snapshot → verification → local Ollama → Atlas reports + issues
+Local product catalog + Atlas data and artifacts → Streamlit dashboard
 ```
 
-## Dataset
+Both Spark consumers read Kafka independently and maintain separate checkpoints. The NLP consumer joins the local product catalog, extracts feature opinions and sentiment with T5, and uses Amazon DistilBERT for eligible general feedback. The event-time consumer aggregates product ratings in 90-day windows with a seven-day watermark.
 
-**Source:** Amazon Reviews 2023 — Electronics Reviews and Product Metadata.
+Spark SQL produces exact feedback counts. Count-Min Sketch (CMS) estimates feature frequencies and HyperLogLog (HLL) estimates distinct customers. The batch jobs publish dashboard CSVs to the default GridFS bucket. Spark SQL also publishes a UUID-scoped reporting snapshot in `spark_sql_snapshots`. The manifest records part checksums and the feedback fingerprint. The reporting runner verifies the exact snapshot before one-shot reporting. Ollama runs locally, and Atlas stores product report versions and linked issues.
 
-| Metric | Value |
-|---|---:|
-| Selected brands | 10 |
-| Selected products | 50 |
-| Products per brand | 5 |
-| Selected reviews | 24,336 |
-| Reviews per product | 300–500 |
-| Historical period | 2007–2023 |
-| Default replay rate | 3 reviews/sec |
-
-The preparation pipeline generates:
-
-- `data/processed/products.jsonl` — Product catalog with 16 fields.
-- `data/processed/reviews_selected.jsonl` — Chronologically sorted reviews with 11 fields.
-
-## System Architecture
-
-Amazon Reviews and Product Metadata
-|
-Scala Spark Data Preparation
-|
-+---------+-------------------+
-|                             |
-products.jsonl            reviews_selected.jsonl
-|                             |
-|                     Python Kafka Producer
-|                             |
-|                           Kafka
-|                             |
-|             +---------------+---------------+
-|             |                               |
-|     KafkaStreamConsumer               EventTimeStream
-|     Parsing and Validation         Parsing and Validation
-+---> Metadata Enrichment                     |
-|                       Windows and Watermark
-NLP Processing                        |
-|                       Rating Aggregations
-MongoDB Reviews and Feedback               |
-|                     MongoDB review_windows
-|                               |
-+---------------+---------------+
-|
-Spark SQL / CMS / HLL
-|
-Incremental LLM Reports
-|
-Streamlit Dashboard
-
-The integrated ingestion path runs through MongoDB Atlas. Spark SQL exports exact feedback counts. The local Ollama job uses them to generate versioned overall product reports. The Streamlit dashboard is a downstream consumer.
-
-## Technology Stack
-
-| Component | Technology |
+| Layer | Technology |
 |---|---|
-| Data preparation | Scala, Spark SQL, DataFrames |
-| Data ingestion | Python, Apache Kafka 3.9.1 |
-| Stream processing | Spark Structured Streaming 4.2.0 |
-| NLP | T5, Amazon DistilBERT |
-| Probabilistic analytics | Count-Min Sketch, HyperLogLog |
-| Database | MongoDB Atlas |
-| Reporting | Local Ollama with Qwen 3.5 4B |
-| Dashboard | Streamlit |
-| Infrastructure | Docker Compose |
-| Development | Scala 2.13.18, sbt 1.11.7 |
+| Data preparation and stream processing | Scala 2.13.18, sbt 1.11.7, Spark 4.2.0 |
+| Replay and broker | Python 3.11, kafka-python 3.0.13, Kafka 3.9.1 in Docker Compose |
+| Local inference | T5 via ONNX Runtime, Amazon DistilBERT via Spark NLP, Qwen 3.5 4B via Ollama |
+| Shared storage and dashboard | MongoDB Atlas, GridFS, Streamlit |
 
-## Getting Started
+The [architecture guide](docs/architecture.md) describes data contracts, checkpoints, and component validation.
 
-### 1. Install Dependencies
+## Dataset and local assets
 
-Ensure Python, a JDK, sbt, and Docker are installed. See the [verified NLP runtime](tasks/nlp_implementation.md#runtime-setup).
+The [data preparation workflow](tasks/data_preparation.md) selects 50 products across 10 brands from Amazon Reviews 2023 Electronics. It selects 300–500 reviews per product, preserves original timestamps, and writes a chronologically sorted 24,336-review dataset and a separate product catalog.
 
-```bash
-pip install -r requirements.txt
-```
+Restore or prepare `data/processed/products.jsonl` and `data/processed/reviews_selected.jsonl`. For the runner, restore the approved 60-review subsets under `data/demo/` using the [demo asset guide](docs/live_demo.md#restore-local-inputs). Restore the pinned T5 graphs, tokenizer, and Amazon sentiment model from the approved private team archive using the [NLP setup guide](tasks/nlp_implementation.md#restore-the-pinned-model-files). Run `shasum -a 256 -c docs/runtime-assets.sha256` from the repository root to compare restored files with the verified local copies. The datasets, model weights, and private archives are outside Git.
 
-### 2. Configure the Environment
+## Dashboard only
 
-Create a local `.env` file using `.env.example` as a template.
-
-Configure the dataset paths, Kafka topic, replay rate, MongoDB URI, and checkpoint location.
-
-Scala applications require environment variables to be available in the process environment.
-
-Do not commit credentials or the local `.env` file.
-
-### 3. Prepare the Dataset
-
-Follow the [Data Preparation](tasks/data_preparation.md) instructions to generate the product catalog and final review dataset.
-
-### 4. Start Kafka
-
-```bash
-docker compose up -d kafka
-```
-
-```bash
-docker exec reviewlens-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic reviews --partitions 3 --replication-factor 1
-```
-
-### 5. Start Spark Structured Streaming
-
-```bash
-sbt compile
-```
-
-Console mode:
-
-```bash
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews console latest"
-```
-
-Restore the [pinned model assets](tasks/nlp_implementation.md#restore-the-pinned-model-files) and make the local configuration available to the Spark process. On the Apple Silicon configuration used for integration testing, run:
-
-```bash
-set -a
-. ./.env
-set +a
-sbt -batch -Dreviewlens.nlp.artifact=spark-nlp-silicon \
-  "Test / runMain reviewlens.streaming.KafkaStreamConsumer ${KAFKA_TOPIC:-reviews} mongodb latest"
-```
-
-### 6. Run the Producer
-
-After the streaming application initializes, open another terminal.
-
-Test with 30 reviews:
-
-```bash
-python producer/producer.py --limit 30
-```
-
-Replay the entire dataset:
-
-```bash
-python producer/producer.py
-```
-
-For isolated testing, use a dedicated Kafka topic, MongoDB collection pair, and checkpoint.
-
-See the task documentation for detailed configuration and troubleshooting.
-
-## Project Status
-
-### Completed
-
-- Metadata exploration, brand and product selection.
-- Targeted review retrieval, cleaning, and validation.
-- Final dataset preparation and schema definition.
-- Python Kafka producer and Kafka integration.
-- Spark Structured Streaming ingestion and validation.
-- Broadcast stream–static metadata enrichment.
-- Integrated NLP and MongoDB Atlas storage for enriched reviews and feedback.
-- Configurable checkpoints and duplicate-prevention testing.
-- Stateful event-time windows, watermarking, MongoDB window storage, and component-level performance evaluation.
-
-### Event-Time Streaming Analytics
-
-Run stateful product-level analytics using 90-day tumbling windows and a seven-day watermark.
-
-```bash
-sbt "runMain reviewlens.streaming.EventTimeStream reviews mongodb"
-```
-
-The consumer independently reads Kafka reviews and stores historical rating distributions in MongoDB's `review_windows` collection.
-
-See [Event-Time Streaming Documentation](tasks/event_time_streaming.md) for configuration, experiments and performance results.
-
-### Overall product reporting
-
-After NLP ingestion, stop feedback writers, publish the exact Spark SQL feedback counts to MongoDB GridFS, then run the local Ollama reporting job. Keep writers stopped through reporting and use the same MongoDB source for both commands. `SPARKSQL_OUTPUT_PATH` applies only to the Spark export. The reporting job reads its statistics from GridFS.
+With Python 3.11, the restored product catalog, and authorized read access to the shared Atlas database, run from the repository root:
 
 ```sh
-sbt 'runMain reviewlens.analytics.SparkSQLAnalytics'
-sbt 'runMain reviewlens.llm.LlmReportJob --once'
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+cp -n .env.example .env
 ```
 
-Reports use one representative sample per product snapshot, processed in sequential batches and published as one final version. See the [reporting guide](docs/llm_reporting.md) for configuration, dashboard queries, and isolated tests.
+Set `MONGODB_URI` in `.env` to your own authorized connection and use the shared `reviewlens` database. Then run:
 
-### In Progress and Next Steps
+```sh
+python -m streamlit run dashboard_v2/app.py
+```
 
-- Product catalog storage.
-- Spark SQL and batch analytics.
-- Count-Min Sketch and HyperLogLog evaluation.
-- Streamlit dashboard.
-- End-to-end performance evaluation.
+Open `http://localhost:8501`. The dashboard reads existing Atlas data and the local catalog. See the [dashboard guide](dashboard_v2/ReadME.md) for configuration and dependencies.
 
-## Validation Results
+## Full pipeline
 
-| Metric | Result |
-|---|---:|
-| Valid prepared reviews | 24,336 |
-| Invalid or duplicate prepared reviews | 0 |
-| Out-of-order prepared reviews | 0 |
-| Unmatched product references | 0 |
-| Streaming test reviews | 30 |
-| Producer test throughput | 2.99 reviews/sec |
-| Successfully enriched reviews | 30 |
-| Enriched review fields | 13 |
-| Unique stored MongoDB reviews | 30 |
-| Duplicate documents after replay | 0 |
+1. Install Python 3.11, JDK 17, sbt, and Docker Compose. Start the Docker daemon. Create the virtual environment and configure `.env` as above. Restore the datasets and NLP assets.
+2. On Apple Silicon, select the verified JVM with `export JAVA_HOME=$(/usr/libexec/java_home -v 17)` and `export PATH="$JAVA_HOME/bin:$PATH"`. If reporting is enabled, start Ollama locally and install the configured `qwen3.5:4b-q4_K_M` model.
+3. Choose an approved demo dataset unused in the shared database. Coordinate access with other writers and run preflight. For example:
 
-The integrated NLP and Atlas benchmark is reported separately in the [evaluation guide](docs/nlp_evaluation.md#integrated-mongodb-benchmark). Full-dataset streaming performance and downstream integration remain under development.
+   ```sh
+   scripts/run-demo.sh demo --check
+   ```
 
-## Documentation
+4. After preflight passes, run the selected dataset once:
 
-- [System Architecture](docs/architecture.md)
-- [Data Schema](docs/data_schema.md)
-- [Data Preparation](tasks/data_preparation.md)
-- [Kafka Producer](tasks/kafka_producer.md)
-- [Spark Structured Streaming](tasks/spark_streaming.md)
-- [MongoDB Setup](tasks/mongodb_setup.md)
+   ```sh
+   scripts/run-demo.sh demo
+   ```
 
-## Local NLP development
+The runner starts local Kafka when needed, starts both Spark consumers, replays 60 reviews, verifies both committed offsets and Atlas records, and runs CMS, HLL, and Spark SQL in that order. It checks the dashboard publications and verifies the Spark SQL reporting snapshot before reporting with a threshold of 100 new feedback records per product. `--skip-llm` skips reporting while retaining snapshot verification.
 
-- [NLP implementation, setup and tests](tasks/nlp_implementation.md)
-- [Audited evaluation and Kafka benchmark](docs/nlp_evaluation.md)
+See the [demo runbook](docs/live_demo.md) for datasets, recovery, and log locations. The [NLP](tasks/nlp_implementation.md#run-the-integrated-pipeline), [event-time](tasks/event_time_streaming.md), and [reporting](docs/llm_reporting.md) guides cover individual stages. The historical runner is specific to the original 1,000-review resume boundary.
 
-## Team
+**Platform support.** The integrated pipeline was verified on macOS ARM64 with Eclipse Adoptium Java 17.0.20 and Spark NLP Silicon 7.0.1. The earlier Windows/JDK 21 verification covered preparation and streaming enrichment. The full pipeline remains unverified on native Windows, Linux/WSL, x64, Java 21, and distributed Spark. The live runners use POSIX process controls, and the historical live runner uses macOS `caffeinate`.
+
+## Validation
+
+| Scope | Result |
+|---|---|
+| Historical baseline | 24,336 reviews, 28,162 feedback records, 1,393 event-time windows, and 50 products across 10 brands |
+| Backup integration | 60 additional reviews, 65 additional feedback records, and two additional event-time windows. Both checkpoints committed offset 60. |
+| Backup analytics and verification | Following manual recovery, CMS, HLL, Spark SQL, and GridFS publication succeeded. Snapshot `bce36c27-d43f-43e9-903b-93dd6cf248e2` was verified. |
+| Backup reporting | 49 products already processed, one with insufficient new feedback, zero committed reports, and zero failures. |
+
+The backup test required manual recovery after integration bugs. It verified the recovered workflow and reporting eligibility checks. The [demo results](docs/live_demo.md#backup-integration-validation), [historical reporting audit](docs/llm_reporting.md#full-historical-production-run-on-13-december-2026), [event-time validation](tasks/event_time_streaming.md#full-historical-dataset-execution), and [NLP evaluation](docs/nlp_evaluation.md) provide the run boundaries and supporting results.
+
+## Team contributions
 
 | Member | Responsibilities |
 |---|---|
-| Lana | Data preparation, Kafka, Spark Structured Streaming, metadata enrichment, and event-time processing |
+| Lana | Dataset preparation, Kafka producer, Spark streaming, metadata enrichment, and event-time processing |
 | Sidra | NLP, feature extraction, sentiment analysis, normalization, and LLM reporting |
-| Aya | MongoDB, Spark SQL, probabilistic data structures, and dashboard |
+| Aya | MongoDB Atlas integration, Spark SQL, probabilistic analytics, and Streamlit dashboard |

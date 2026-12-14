@@ -112,6 +112,6 @@ After recovery, the consumer reached the final Kafka offset with zero remaining 
 
 The full historical dataset was successfully replayed through Kafka, processed using Spark Structured Streaming, and persisted to MongoDB Atlas.
 
-All planned validation checks passed. The final `review_windows` collection contains 1,393 event-time window documents representing 24,336 reviews across 50 products.
+All planned validation checks passed. The historical baseline contained 1,393 event-time window documents representing 24,336 reviews across 50 products. The later [backup integration test](../docs/live_demo.md#backup-integration-validation) added two windows.
 
 The collection is ready for downstream analytics and dashboard integration.

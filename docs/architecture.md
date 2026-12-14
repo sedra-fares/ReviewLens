@@ -1,7 +1,7 @@
 # ReviewLens — System Architecture
 
 **Version:** 2.2
-**Status:** Core Components Implemented — End-to-End Integration in Progress
+**Scope:** Implemented architecture and historical validation
 
 ## 1. Project Overview
 
@@ -123,33 +123,11 @@ The streaming consumer supports three independently selectable execution modes:
 
 The combined consumer integrates metadata enrichment with all three execution modes.
 
-### 3.2 Target End-to-End Architecture
+### 3.2 Batch analytics and dashboard
 
-```text
-Prepared Product Catalog -----------------> MongoDB products
-Prepared Reviews -> Python Producer -> Kafka
-                                        |
-                 +----------------------+------------------+
-                 |                                         |
-          Main Spark Consumer                       EventTimeStream
-          Validation + Metadata                     Validation
-                 |                                  Windows + Watermark
-          NLP + Rule-based Normalization                   |
-                 |                                  Rating Aggregations
-          MongoDB reviews + feedback                MongoDB review_windows
-                 |                                         |
-                 +----------------------+------------------+
-                                        |
-                        Spark SQL / CMS / HLL analytics
-                                        |
-                          LLM + Previous Reports
-                                        |
-                             MongoDB feature_reports + issues
-                                        |
-                            Streamlit Dashboard
-```
+Both consumers run locally and persist independent results to shared Atlas. After ingestion drains and feedback writers stop, Spark SQL, CMS, and HLL read `feedback` and publish CSV artifacts to the default GridFS bucket. Spark SQL also publishes an immutable reporting snapshot. The verification command checks its UUID, file inventory and checksums, and fingerprint against stored feedback before the local Ollama job starts. Streamlit combines the local catalog with Atlas collections and dashboard GridFS artifacts.
 
-Product-level windows do not depend on NLP. Historical feature-level trends can be calculated separately from normalized feedback using Spark SQL. CMS/HLL input alignment, streaming integration, reporting and dashboard connections require final team validation.
+See the [demo execution order and validation](live_demo.md#outputs-and-failure-recovery) and the [reporting contract](llm_reporting.md#exact-counts-and-sample-selection).
 
 ## 4. System Components
 
@@ -214,7 +192,7 @@ The producer:
 
 Reviews from different brands and products are published into a shared Kafka topic.
 
-The default replay rate is three reviews per second. Higher replay rates have been evaluated for standalone event-time streaming; integrated throughput remains to be measured.
+The default replay rate is three reviews per second. Higher rates were evaluated for the standalone event-time consumer. The [historical NLP and reporting run](llm_reporting.md#full-historical-production-run-on-13-december-2026) records the observed integrated replay rate for its workload.
 
 Kafka provides a buffer between the producer and downstream Spark processing.
 
@@ -257,10 +235,7 @@ Spark consumes incoming Kafka review messages, validates their structure, enrich
 
 `EventTimeStream.scala` implements stateful product-level window aggregations, watermarking, MongoDB window persistence and streaming metrics. Component-level testing is complete. See [Event-Time Streaming](../tasks/event_time_streaming.md).
 
-#### Remaining Functionality
-
-- Integration of CMS and HLL into the streaming workflow.
-- Full-dataset performance and reliability evaluation.
+CMS and HLL are downstream batch jobs over stored feedback. They run after ingestion drains.
 
 The consumer resumes from its Spark checkpoint. See the [historical benchmark compatibility note](nlp_evaluation.md#reproduce-in-an-isolated-test-environment).
 
@@ -435,7 +410,7 @@ Event time is the original review creation time, distinct from Kafka arrival and
 
 See [Event-Time Streaming](../tasks/event_time_streaming.md) for experiments and execution details.
 
-**Status:** Implemented and component-tested. Full pipeline and dashboard integration remain pending.
+The independent consumer was validated on the full historical dataset. Dashboard v2 reads stored windows. The backup integration confirmed both consumers committed offset 60.
 
 ### 4.7 Probabilistic Data Structures
 
@@ -477,19 +452,7 @@ src/main/scala/reviewlens/analytics/HLLAnalytics.scala
 
 #### Evaluation
 
-CMS and HLL will be evaluated against equivalent exact Spark calculations.
-
-The evaluation includes:
-
-- Absolute estimation error.
-- Relative estimation error.
-- Memory consumption.
-- Execution time.
-- Scalability under increasing input volume or cardinality.
-
-The final parameters, analytical grouping strategy, and streaming state management approach must be validated using the prepared dataset and structured NLP feedback.
-
-**Status:** CMS and HLL implementation files are available. Streaming integration and complete evaluation remain pending.
+Both jobs compare estimates with exact Spark counts and export group results plus evaluation metrics under their configured output directory. CMS groups feature feedback by product, normalized feature, and sentiment. HLL estimates distinct users for feature and general feedback. The jobs publish these CSVs to GridFS after local output completes. The dashboard derives comparison metrics from its displayed result rows. The backup recovery verified publication and file contents for both jobs. Memory use and maximum throughput were outside that verification.
 
 ### 4.8 MongoDB Storage
 
@@ -507,11 +470,11 @@ Different data entities are maintained in separate collections.
 
 | Collection | Purpose | Status |
 |---|---|---|
-| `products` | Complete product catalog | Planned |
 | `reviews` | Enriched customer reviews | Implemented and tested |
 | `feedback` | Structured NLP feedback | Implemented and tested |
 | `review_windows` | Product-level historical rating aggregations | Implemented and tested |
-| `analytics` | Analytical results | Proposed |
+| `fs.files`, `fs.chunks` | Dashboard CSV artifacts in the default GridFS bucket | Implemented and verified |
+| `spark_sql_snapshots.files`, `spark_sql_snapshots.chunks` | Immutable reporting snapshots and manifests | Implemented and verified |
 | `feature_reports` | Immutable, versioned reports and submitted feedback IDs by scope | Implemented |
 | `issues` | Historical product issues linked from the report version that first detected them | Implemented |
 
@@ -519,7 +482,7 @@ Different data entities are maintained in separate collections.
 
 The independent event-time query stores updated aggregations in `review_windows` using deterministic `window_id` values, unique indexing and upserts. Window timestamps are serialized as strings. Active windows may change as new reviews arrive.
 
-Use separate Kafka topics, collection pairs and checkpoints for smoke tests and deliberate replays. See the [run instructions](../tasks/nlp_implementation.md#run-the-integrated-pipeline). The full product catalog and downstream analytics and report collections remain separate integration work.
+Use separate Kafka topics, collection pairs and checkpoints for smoke tests and deliberate replays. See the [run instructions](../tasks/nlp_implementation.md#run-the-integrated-pipeline). The full product catalog stays in local `products.jsonl` for Spark enrichment and dashboard navigation.
 
 ### 4.9 Spark SQL and Batch Analytics
 
@@ -549,9 +512,7 @@ The original Amazon average rating is retrieved from the product catalog rather 
 
 Individual customer ratings remain available for analytical processing.
 
-Spark SQL results are intended to provide structured evidence for the dashboard and LLM reporting component.
-
-**Status:** Implementation file available. Input schema alignment, execution on the final dataset, and downstream integration remain pending validation.
+Spark SQL publishes five dashboard CSV groups and a separate manifest-backed reporting snapshot. The reporting path reads exact statistics from the verified GridFS snapshot.
 
 ### 4.10 Incremental LLM Reporting
 
@@ -563,35 +524,7 @@ The dashboard resolves `new_issue_ids` from the latest overall report for a prod
 
 ### 4.11 Dashboard
 
-**Technology:** Streamlit.
-
-The dashboard provides an interactive interface for exploring products, customer feedback, analytical results, and generated reports.
-
-The intended navigation hierarchy is:
-
-```text
-Brand → Product Type → Product → Feature → Customer Feedback
-```
-
-The dashboard is intended to visualize:
-
-- Available brands and product types.
-- Product information and images.
-- Original Amazon average ratings.
-- Original Amazon rating counts.
-- Processed review counts.
-- Product feature frequencies.
-- Feature-level sentiment distributions.
-- Frequently reported complaints.
-- Distinct customer estimates.
-- Historical feedback trends.
-- CMS and HLL evaluation results.
-- Latest product reports.
-- Historical report versions.
-
-The dashboard retrieves stored product information and analytical results from MongoDB.
-
-**Status:** Planned integration.
+[Dashboard v2](../dashboard_v2/ReadME.md) is the submitted Streamlit application. It loads local product metadata and reads shared Atlas reviews, feedback, rating windows, stored reports, and linked issues. Its CMS and HLL views use CSV results from the default Atlas GridFS bucket. Product-level reports are produced by the separate local Ollama job.
 
 ## 5. Data Flow
 
@@ -624,21 +557,17 @@ reviews_selected.jsonl -> Python Producer -> Kafka
 
 The queries have independent checkpoints and consume the same stream. MongoDB and local JSON are alternative NLP output modes.
 
-### 5.3 Target Analytics and Reporting Flow
+### 5.3 Analytics and reporting flow
 
 ```text
-MongoDB reviews + normalized feedback + review_windows
-                         |
-               Spark SQL / CMS / HLL
-                         |
-                Analytical Results
-                         |
-          LLM + Previous Reports -> MongoDB feature_reports + issues
-                         |
-                  Streamlit Dashboard
+Atlas feedback -> Spark SQL / CMS / HLL -> default GridFS dashboard CSVs
+               -> Spark SQL snapshot -> GridFS manifest + parts
+               -> UUID, checksum and fingerprint verification
+               -> local Ollama -> Atlas feature_reports + issues
+Local product catalog + Atlas reviews, feedback, windows, reports and GridFS -> Streamlit
 ```
 
-Downstream integration remains to be validated. Historical feature aggregations may use the original feedback timestamp and normalized feature without another stateful query.
+Historical feature aggregations use the original feedback timestamp and normalized feature. The two runners verify the exact Spark SQL publication before reporting.
 
 ## 6. Team Responsibilities
 
@@ -1035,7 +964,7 @@ All clean runs passed aggregate count, uniqueness and rating consistency checks.
 | Duplicate-prevention replay testing | Completed |
 | Combined streaming consumer | Compilation passed |
 | Integrated Atlas consumer runtime testing | Passed on Apple Silicon |
-| Product catalog storage | Pending |
+| Product catalog storage | Local prepared JSONL used by Spark and Streamlit |
 | NLP component development | Implemented |
 | T5 feature–opinion–sentiment extraction | Implemented |
 | Conditional sentiment fallback | Implemented |
@@ -1048,19 +977,17 @@ All clean runs passed aggregate count, uniqueness and rating consistency checks.
 | Watermarking | Implemented and tested |
 | Window persistence | Implemented and tested |
 | Event-time component performance evaluation | Completed |
-| Spark SQL analytics | Exact feedback CSV exports wired to reporting |
-| Count-Min Sketch | Implementation available; integration pending |
-| HyperLogLog | Implementation available; integration pending |
-| Probabilistic evaluation | Pending complete validation |
-| Incremental LLM reporting | Periodic and manual execution use verified Spark CSV exports |
-| Dashboard integration | Pending |
-| Full-dataset performance evaluation | Pending |
+| Spark SQL analytics | Exact feedback CSVs and immutable GridFS reporting snapshots |
+| Count-Min Sketch and HyperLogLog | Batch calculation, exact-count comparison, and GridFS publication verified |
+| Incremental LLM reporting | Local Ollama uses the verified GridFS snapshot and writes versioned reports |
+| Dashboard integration | Streamlit v2 reads the local catalog and Atlas data and artifacts |
+| Historical and backup validation | Full historical baseline and backup recovery documented in the [demo runbook](live_demo.md#backup-integration-validation) |
 
 ## 12. Current Limitations and Evaluation Requirements
 
 The offline preparation pipeline has been validated using all 24,336 selected reviews.
 
-Kafka production, Spark metadata enrichment, and MongoDB review storage have been tested using 30 reviews.
+The original 30-review smoke test covered Kafka production, Spark enrichment, and MongoDB review storage. Subsequent historical validation covered all 24,336 selected reviews. The backup test verified the recovered sequence after integration bugs.
 
 The integrated Atlas tests cover smoke, replay, and one optimized 300-review run on macOS ARM64. See the [performance results and limitations](nlp_evaluation.md#integrated-mongodb-benchmark).
 
@@ -1076,7 +1003,7 @@ The historical review distribution is uneven across years. The 90-day window was
 
 Three reviews per second is the tested nominal rate. The maximum sustainable rate has not been established.
 
-The complete system must be evaluated using:
+The following measures distinguish component behavior from integrated performance and operational reliability:
 
 - End-to-end throughput.
 - Processing latency.

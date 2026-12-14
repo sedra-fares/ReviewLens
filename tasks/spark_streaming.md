@@ -162,7 +162,7 @@ MongoDB mode supports configurable collection names and checkpoint locations.
 
 ### 4.7 MongoDB Integration
 
-The default Atlas collections are `reviewlens.reviews` and `reviewlens.feedback`. The [current MongoDB integration](mongodb_setup.md#3-spark-streaming-integration) uses review `$set` upserts and separate feedback writes. The replacement upserts in the historical results below were part of the earlier enrichment-only consumer.
+The default Atlas collections are `reviewlens.reviews` and `reviewlens.feedback`. The [current MongoDB integration](mongodb_setup.md#initialization) uses review `$set` upserts and separate feedback writes. The replacement upserts in the historical results below were part of the earlier enrichment-only consumer.
 
 ### 4.8 Checkpointing and Resource Management
 
@@ -285,15 +285,7 @@ The test used the isolated collection:
 
 `reviewlens.reviews_enrichment_test`
 
-In that historical test, the earlier consumer replayed the same Kafka messages with a new checkpoint. These commands describe the old implementation:
-
-```powershell
-$env:SPARK_CHECKPOINT_LOCATION = "data/checkpoints/reviews_enrichment_retry_test"
-```
-
-```powershell
-sbt "runMain reviewlens.streaming.KafkaStreamConsumer reviews_enrichment_test mongodb earliest"
-```
+The earlier consumer replayed the same Kafka messages with a fresh checkpoint. For current runs, use the [integrated NLP instructions](nlp_implementation.md#run-the-integrated-pipeline) and `REVIEWLENS_NLP_MONGO_CHECKPOINT`.
 
 The producer was not executed again.
 
@@ -391,22 +383,14 @@ Related documentation:
 - Updating the static product catalog requires restarting the streaming application.
 - Unmatched product references cause the affected micro-batch to fail.
 - The Atlas writer stores review datetimes as UTC strings and includes explicit nulls.
-- Full-dataset validation remains open. The [integrated Atlas benchmark](../docs/nlp_evaluation.md#integrated-mongodb-benchmark) used 300 reviews.
+- The [300-review benchmark](../docs/nlp_evaluation.md#integrated-mongodb-benchmark) measured the optimized local workload. The later [historical run](../docs/llm_reporting.md#full-historical-production-run-on-13-december-2026) validated the full dataset.
 - Duplicate prevention has been verified, but complete exactly-once processing has not been established.
 - The Atlas pipeline writes to two collections non-atomically.
 
-## 11. Status and Next Steps
+## 11. Integrated validation
 
 **Status: Completed and tested for core streaming ingestion, enrichment, and review storage.**
 
 Completed functionality includes Kafka consumption, schema parsing, review validation, broadcast metadata enrichment, configurable execution modes, checkpointing, MongoDB upserts, and duplicate-prevention testing.
 
-The next development stage includes:
-
-- Event-time windows using `review_datetime`.
-- Watermark configuration and late-event testing.
-- Stateful streaming aggregations.
-- Probabilistic analytics integration.
-- Full-pipeline performance and reliability evaluation.
-
-Event-time processing will be implemented in the `event-time-processing` branch.
+The independent [event-time consumer](event_time_streaming.md) handles event-time windows, watermarks, and stateful rating aggregates. The [demo runner](../docs/live_demo.md) coordinates both consumers and starts the batch analytics after both checkpoints commit. The backup validation documents a manual recovery through analytics and reporting.

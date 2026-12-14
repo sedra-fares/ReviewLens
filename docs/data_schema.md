@@ -212,7 +212,7 @@ The `review_id` is used for:
 - Duplicate detection during data preparation.
 - Identifying reviews throughout the streaming pipeline.
 - MongoDB upsert operations.
-- Associating future NLP feedback with its source review.
+- Associating NLP feedback with its source review.
 
 ## 8. Pipeline Usage
 
@@ -391,6 +391,6 @@ The product catalog, review schema and enriched review schema have been implemen
 
 The offline dataset validation covers all 24,336 selected reviews. The streaming enrichment, MongoDB storage and replay tests have been completed using a 30-review test dataset.
 
-The integrated NLP and Atlas path was validated separately through a [30-review replay and a 300-review performance run](nlp_evaluation.md#integrated-mongodb-benchmark). Full-dataset streaming evaluation, event-time windowing, watermarking, and Atlas product catalog storage remain open.
+The [NLP replay and performance results](nlp_evaluation.md#integrated-mongodb-benchmark) document the earlier 30- and 300-review cohorts. Later historical runs validated [NLP storage and reporting](llm_reporting.md#full-historical-production-run-on-13-december-2026) and [event-time windowing](../tasks/event_time_streaming.md#full-historical-dataset-execution) at full dataset scale. The product catalog remains a local JSONL file.
 
 Future changes affecting field names, data types, relationships or validation rules must be reflected in this document.

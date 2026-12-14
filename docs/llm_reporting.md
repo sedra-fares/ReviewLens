@@ -6,7 +6,7 @@ ReviewLens produces one logical report per `parent_asin` and keeps each version.
 
 1. Finish NLP ingestion and stop all feedback writers. Keep them stopped throughout the Spark export and reporting run.
 2. Export the existing Spark SQL analytics and wait for `Spark SQL GridFS snapshot published`.
-3. Start the reporting job with the same MongoDB settings.
+3. Set `SPARKSQL_EXPECTED_SNAPSHOT_ID` to the UUID from the successful Spark SQL run and verify that exact publication. Start reporting only after verification succeeds.
 
 ```sh
 export LLM_BASE_URL=http://localhost:11434
@@ -15,7 +15,11 @@ export LLM_TIMEOUT_SECONDS=120
 export SPARKSQL_OUTPUT_PATH=data/analytics/spark_sql_feedback_results
 
 sbt -Dreviewlens.nlp.artifact=spark-nlp-silicon 'runMain reviewlens.analytics.SparkSQLAnalytics'
-sbt -Dreviewlens.nlp.artifact=spark-nlp-silicon 'runMain reviewlens.llm.LlmReportJob --once'
+# Copy the UUID from the successful Spark SQL publication line.
+export SPARKSQL_EXPECTED_SNAPSHOT_ID=YOUR_SNAPSHOT_UUID
+export LLM_MIN_NEW_FEEDBACK=100
+sbt -Dreviewlens.nlp.artifact=spark-nlp-silicon 'runMain reviewlens.llm.VerifySparkSqlSnapshot' &&
+  sbt -Dreviewlens.nlp.artifact=spark-nlp-silicon 'runMain reviewlens.llm.LlmReportJob --once'
 ```
 
 Export `MONGODB_URI` first. The reporting database and feedback collection default to `reviewlens` and `feedback`. If configured explicitly, use the same `MONGODB_DATABASE` and `MONGODB_FEEDBACK_COLLECTION` for Spark and reporting. Reports and issues are stored in that database. Ollama must already be running with the installed model. Omit `--once` for periodic runs against the same verified export. Use `--once --include-small` to allow a product with one eligible feedback record. Each pass reports committed, already processed, insufficient, failed or deferred, and pending persistence counts. A one-time run exits unsuccessfully if work failed, is deferred, is awaiting persistence, or remains unvisited in the sweep.
@@ -97,6 +101,8 @@ A final `--once` pass with writers stopped finished in **50.564 seconds** of wal
 The audit establishes structural correctness and reproduces all 50 current ordered samples. Evaluating semantic accuracy requires human review of the generated findings against the feedback. Model summaries may omit supported findings, state unsupported conclusions, or describe the same problem under different names. The earlier 1,000-review audit documents examples.
 
 The local historical orchestrator at `scripts/run-historical.sh` is specific to the verified 1,000-review starting boundary. It preserves the existing Spark checkpoint and requires a complete drain before Spark SQL runs. Use the standalone reporting command above for reporting-only checks or recovery on a completed historical snapshot.
+
+See the [backup integration validation](live_demo.md#backup-integration-validation) for the later run with manual recovery and an eligibility-only reporting pass.
 
 ## Runner snapshot verification
 

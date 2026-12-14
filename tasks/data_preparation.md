@@ -213,7 +213,7 @@ See [Data Schema](../docs/data_schema.md) for complete field definitions.
 
 ### Configure the Environment
 
-Requires Python, Java 21, Scala 2.13.18, Spark 4.2.0, and sbt.
+The following preparation commands use Windows PowerShell and Java 21. They cover the batch data preparation path. For the verified Apple Silicon environment used by the integrated workflow, see the [NLP runtime setup](nlp_implementation.md#runtime-setup).
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -342,7 +342,7 @@ Spark enriches incoming reviews with `brand` and `product_type` using a broadcas
 | Unique MongoDB reviews | 30 |
 | Duplicate documents after replay | 0 |
 
-Full-dataset streaming and downstream integration remain pending.
+The later [historical run](../docs/llm_reporting.md#full-historical-production-run-on-13-december-2026) and [event-time validation](event_time_streaming.md#full-historical-dataset-execution) used the full selected dataset. For submission, use the [runtime asset manifest](../docs/runtime-assets.sha256) to compare the prepared files with the team copies.
 
 ## 11. Limitations
 

@@ -1,63 +1,23 @@
-# MongoDB Atlas Integration
+# MongoDB Atlas integration
 
-## Objective
+Aya established the original Atlas integration, Scala driver support, and local MongoDB option in Docker Compose. The historical verification and cutover records are preserved below.
 
-Integrate MongoDB Atlas with the ReviewLens project to store validated and enriched reviews and NLP feedback from Kafka and Spark Structured Streaming.
+## Initialization
 
-## Implementation
+The `mongodb` mode in [KafkaStreamConsumer.scala](../src/main/scala/reviewlens/streaming/KafkaStreamConsumer.scala) opens [MongoFeedbackWriter.scala](../src/main/scala/reviewlens/storage/MongoFeedbackWriter.scala) with the URI from `MONGODB_URI` and calls `initialize()` before starting the streaming query. This creates the required indexes in `reviewlens`. The original standalone setup utility has been retired. Use an authorized read-only ping or the [demo preflight](../docs/live_demo.md) when checking shared Atlas access.
 
-### 1. MongoDB Setup
+| Collection | Purpose | Indexes initialized by the NLP writer |
+|---|---|---|
+| `reviews` | One enriched review per deterministic `review_id`, including NLP status | Unique ascending `review_id` |
+| `feedback` | Feature opinions and general sentiment, with zero or more records per review | Unique ascending `feedback_id`; non-unique ascending `review_id`; non-unique ascending compound `(parent_asin, feature_normalized)` |
 
-- Created a MongoDB Atlas database named `reviewlens`.
-- Created the `reviews` collection.
-- Configured MongoDB connection using the `MONGODB_URI` environment variable.
-- Added the MongoDB Scala Driver dependency.
-- Added a MongoDB service to Docker Compose for local development and testing.
+The independent event-time consumer writes `review_windows` using a unique `window_id`. Batch analytics publish CSV artifacts in the default GridFS bucket, and Spark SQL publishes immutable reporting snapshots in `spark_sql_snapshots`. The report job stores versioned product reports and linked issues in `feature_reports` and `issues`. The product catalog remains a local JSONL file used by Spark and the dashboard.
 
-### 2. MongoDB Setup Utility
+## Writes and configuration
 
-The original setup used `MongoDBSetup.scala` to verify the connection. This utility writes a demo record to `reviewlens.reviews` and is unsuitable for read-only operational checks.
+The NLP consumer validates each review, joins the product catalog, and runs local inference. The writer first bulk-upserts current feedback by `feedback_id`, then removes obsolete feedback for successful inference attempts, and finally updates pipeline-owned review fields by `review_id` using `$set`. Cleanup skips reviews with a T5 or fallback inference failure. Writes across the two collections are non-atomic. Write errors propagate to Spark so it can retry the micro-batch from its checkpoint.
 
-- Connected to the MongoDB database.
-- Listed available collections.
-- Created a unique index on `review_id` to prevent duplicate review identifiers.
-- Used an upsert operation for the setup test review to avoid inserting duplicate test records.
-
-### 3. Spark Streaming Integration
-
-The integrated consumer validates reviews, joins the static product catalog, and runs NLP before `MongoFeedbackWriter` writes to Atlas. It upserts current feedback by `feedback_id`, removes stale feedback in ordered bulk writes, and updates pipeline-owned review fields by `review_id` using `$set`. Cleanup skips reviews with a T5 or fallback inference failure.
-
-See the [collection schemas](../docs/data_schema.md#84-mongodb-storage) and [indexes and write order](../docs/architecture.md#48-mongodb-storage).
-
-### 4. Review Validation
-
-Updated `ReviewValidator.scala` to ensure that `review_id` is not null or empty.
-
-- Required review identifiers must not be null.
-- Review identifiers must not be empty or contain only whitespace.
-- Existing validation rules for the other review fields remain in place.
-
-### 5. Configuration
-
-Set `MONGODB_URI` in the Spark process environment without exposing credentials. The default topic is `reviews`, with destinations `reviewlens.reviews` and `reviewlens.feedback`. Use `MONGODB_COLLECTION` and `MONGODB_FEEDBACK_COLLECTION` for distinct collection overrides. The default checkpoint for that topic is `data/checkpoints/reviews_nlp_mongodb`. The active override is `REVIEWLENS_NLP_MONGO_CHECKPOINT`.
-
-Use isolated topic, collection, and checkpoint names for validation. See the [integrated run instructions](nlp_implementation.md#run-the-integrated-pipeline).
-
-## Data Flow
-
-Python Producer → Kafka → Spark Structured Streaming → JSON Parsing → Review Validation → Product Metadata Enrichment → NLP Processing → MongoDB Atlas
-
-## Files
-
-- `.env.example`
-- `src/main/scala/reviewlens/MongoDBSetup.scala`
-- `src/main/scala/reviewlens/streaming/KafkaStreamConsumer.scala`
-- `src/main/scala/reviewlens/storage/MongoFeedbackWriter.scala`
-- `src/main/scala/reviewlens/streaming/ReviewValidator.scala`
-
-## Idempotency
-
-Unique indexes enforce review and feedback IDs. MongoDB errors propagate to Spark so a failed micro-batch can be replayed. The collections are updated non-atomically. Stop any older replacement-upsert consumer before cutover because it can erase NLP fields from matching reviews.
+Set `MONGODB_URI` in the Spark process environment. Use separate `MONGODB_COLLECTION` and `MONGODB_FEEDBACK_COLLECTION` names for authorized isolated validation. The default checkpoint is `data/checkpoints/<topic>_nlp_mongodb`; the active override is `REVIEWLENS_NLP_MONGO_CHECKPOINT`. Keep the topic, collection pair, and checkpoint aligned. See the [collection schemas](../docs/data_schema.md#84-mongodb-storage) and the [isolated run instructions](nlp_implementation.md#run-the-integrated-pipeline).
 
 ## Testing
 
