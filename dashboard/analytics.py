@@ -1,4 +1,8 @@
 from pathlib import Path
+from io import BytesIO
+
+from gridfs import GridFSBucket
+from db import get_database
 
 import altair as alt
 import pandas as pd
@@ -47,7 +51,30 @@ def load_csv(file_path: str) -> pd.DataFrame:
         st.warning(f"Could not load {Path(file_path).name}: {error}")
         return pd.DataFrame()
 
+@st.cache_data
+def load_csv_from_gridfs(relative_path: str) -> pd.DataFrame:
+    """Load a CSV file stored in MongoDB Atlas GridFS."""
 
+    try:
+        db = get_database()
+        bucket = GridFSBucket(db)
+
+        file_doc = db["fs.files"].find_one(
+            {"metadata.relative_path": relative_path},
+            sort=[("uploadDate", -1)],
+        )
+
+        if not file_doc:
+            st.warning(f"CSV file not found in MongoDB: {relative_path}")
+            return pd.DataFrame()
+
+        file_bytes = bucket.open_download_stream(file_doc["_id"]).read()
+
+        return pd.read_csv(BytesIO(file_bytes))
+
+    except Exception as error:
+        st.warning(f"Could not load CSV from MongoDB: {error}")
+        return pd.DataFrame()
 # ============================================================
 # CHART HELPERS
 # ============================================================
@@ -183,7 +210,9 @@ def display_results_folder(folder: Path, title: str):
         return
 
     for file_path in result_files:
-        data = load_csv(str(file_path))
+        relative_path = file_path.relative_to(ANALYTICS_DIR).as_posix()
+        data = load_csv_from_gridfs(relative_path)
+
         if data.empty:
             st.info("A result set is currently empty.")
             continue
@@ -214,7 +243,10 @@ def display_results_folder(folder: Path, title: str):
                 key=f"download_{file_path}",
             )
 
-        st.markdown('<div class="analytics-section-spacer"></div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="analytics-section-spacer"></div>',
+            unsafe_allow_html=True,
+        )
 
 
 # ============================================================
@@ -234,9 +266,11 @@ def display_evaluation_metrics(folder: Path):
     st.markdown("#### Evaluation & Accuracy")
 
     for file_path in metrics_files:
-        data = load_csv(str(file_path))
+        relative_path = file_path.relative_to(ANALYTICS_DIR).as_posix()
+        data = load_csv_from_gridfs(relative_path)
 
         st.markdown(f"##### {_friendly_result_title(file_path)}")
+
         with st.container(border=True):
             if data.empty:
                 st.info("No evaluation records available.")
