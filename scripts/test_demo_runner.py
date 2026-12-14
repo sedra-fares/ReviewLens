@@ -126,7 +126,8 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(demo.DemoError):
             demo.llm_outcome(f"Reporting pass status=incomplete committed=0 {info}")
 
-    def test_replacing_gridfs_implementation_is_blocked(self):
+    def test_gridfs_publisher_requires_upload_before_scoped_cleanup(self):
+        current = (demo.MAIN_SOURCE / "analytics/GridFSAnalyticsWriter.scala").read_text()
         with tempfile.TemporaryDirectory() as tmp, patch.object(demo, "MAIN_SOURCE", Path(tmp)):
             root = Path(tmp) / "analytics"
             root.mkdir()
@@ -135,11 +136,22 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(demo.DemoError, "must be integrated"):
                 demo.require_safe_publisher()
             writer = root / "GridFSAnalyticsWriter.scala"
-            writer.write_text("bucket.delete (prior)")
-            with self.assertRaisesRegex(demo.DemoError, "deletes prior"):
-                demo.require_safe_publisher()
-            writer.write_text("bucket.uploadFromStream")
+            writer.write_text(current)
             demo.require_safe_publisher()
+            for unsafe in ("bucket.delete(prior)\n" + current,
+                           current.replace('"metadata.analytics_name"', '"filename"'),
+                           current.replace("bucket.delete(id)", "bucket.delete(prior)")):
+                writer.write_text(unsafe)
+                with self.assertRaisesRegex(demo.DemoError, "upload before scoped cleanup"):
+                    demo.require_safe_publisher()
+
+    def test_requires_one_snapshot_id_from_current_job_log(self):
+        snapshot = "12345678-abcd-4321-8765-0123456789ab"
+        publication = f"Spark SQL GridFS snapshot published: {snapshot}\n"
+        self.assertEqual(demo.published_snapshot_id("[info] running analytics\n" + publication), snapshot)
+        for log in ("", publication * 2, publication.replace(snapshot, "wrong-id")):
+            with self.assertRaisesRegex(demo.DemoError, "exactly one valid"):
+                demo.published_snapshot_id(log)
 
     def test_gridfs_verifies_fresh_file_inventory_and_bytes(self):
         db = Mock()
@@ -168,11 +180,12 @@ class ValidationTests(unittest.TestCase):
 
 
 class OrchestrationTests(unittest.TestCase):
-    def exercise(self, failed_consumer=False, skip_llm=True, stalled_commit=False):
+    def exercise(self, failed_consumer=False, skip_llm=True, stalled_commit=False, invalid_snapshot=False):
         rows, catalog = fixture()
         source = jsonl(rows)
         reviews, windows = demo.validate_dataset("demo", source, catalog, set())
         actions = []
+        snapshot = "12345678-abcd-4321-8765-0123456789ab"
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp) / "runs"
             stack.enter_context(patch.object(demo, "RUN_ROOT", root))
@@ -207,10 +220,15 @@ class OrchestrationTests(unittest.TestCase):
                         assert self.env["REVIEWLENS_NLP_MONGO_CHECKPOINT"] != self.env["EVENT_TIME_CHECKPOINT"]
                         assert self.env["EVENT_TIME_STARTING_OFFSETS"] == "earliest"
                         assert argv[-2:] == ["--limit", "60"]
+                    if name in ("snapshot-verification", "reporting"):
+                        assert self.env["SPARKSQL_EXPECTED_SNAPSHOT_ID"] == snapshot
+                    if name == "reporting":
+                        assert self.env["LLM_MIN_NEW_FEEDBACK"] == "100"
 
                 def text(self, name):
                     return {"nlp": "Integrated NLP MongoDB stream started!",
                             "event-time": "Streaming query started:",
+                            "spark-sql": f"Spark SQL GridFS snapshot published: {snapshot}\n",
                             "producer": acknowledgments(), "reporting": ""}[name]
 
                 def alive(self, names):
@@ -219,10 +237,9 @@ class OrchestrationTests(unittest.TestCase):
 
                 def finish(self, name, seconds, watch=()):
                     self.active.pop(name)
-                    if name == "spark-sql":
-                        path = Path(self.env["SPARKSQL_OUTPUT_PATH"])
-                        path.mkdir()
-                        (path / "_reviewlens_feedback_snapshot").write_text("0" * 64)
+                    if name == "snapshot-verification":
+                        demo.require(not invalid_snapshot, "snapshot-verification failed")
+                        actions.append(("verified", "snapshot"))
 
                 def stop(self, names, success=False):
                     for name in names:
@@ -243,6 +260,9 @@ class OrchestrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(demo.DemoError, error):
                     demo.run_live({}, ["sbt"], source, reviews, windows, Mock(), skip_llm)
                 mocks["verify_ingestion"].assert_not_called()
+            elif invalid_snapshot:
+                with self.assertRaisesRegex(demo.DemoError, "snapshot-verification failed"):
+                    demo.run_live({}, ["sbt"], source, reviews, windows, Mock(), skip_llm)
             else:
                 demo.run_live({}, ["sbt"], source, reviews, windows, Mock(), skip_llm)
             self.assertFalse((root / "active.lock").exists())
@@ -257,10 +277,16 @@ class OrchestrationTests(unittest.TestCase):
             self.assertLess(actions.index(("verified", "ingestion")), actions.index(("start", "cms")))
             self.assertLess(actions.index(("published", "cms")), actions.index(("start", "hll")))
             self.assertLess(actions.index(("published", "hll")), actions.index(("start", "spark-sql")))
+            self.assertLess(actions.index(("published", "spark-sql")), actions.index(("verified", "snapshot")))
             if skip:
                 self.assertNotIn(("start", "reporting"), actions)
             else:
-                self.assertLess(actions.index(("published", "spark-sql")), actions.index(("start", "reporting")))
+                self.assertLess(actions.index(("verified", "snapshot")), actions.index(("start", "reporting")))
+
+    def test_failed_snapshot_verification_blocks_reporting(self):
+        actions = self.exercise(skip_llm=False, invalid_snapshot=True)
+        self.assertIn(("start", "snapshot-verification"), actions)
+        self.assertNotIn(("start", "reporting"), actions)
 
     def test_early_consumer_failure_never_replays(self):
         actions = self.exercise(failed_consumer=True)

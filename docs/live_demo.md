@@ -31,9 +31,9 @@ Install the project Python requirements in `.venv` or point `REVIEWLENS_PYTHON` 
 
 Use sbt and the existing [NLP model assets and runtime setup](../tasks/nlp_implementation.md#runtime-setup). On macOS ARM64 the runner defaults to the verified Silicon artifact and JDK 17. The standard build uses the default Spark NLP artifact. Set `REVIEWLENS_DEMO_NLP_PROFILE=standard` to select it explicitly. The standard profile accepts JDK 17 or 21. The platform-specific NLP verification in the project documentation applies to the Silicon setup.
 
-The runner requires GridFS-enabled CMS, HLL and Spark SQL publishers that preserve previous artifacts. This branch has CSV-only jobs. Remote main adds GridFS upload, but its publisher deletes previous files before upload, so the runner also blocks that implementation before Kafka replay. Once a compatible publisher is integrated, each stage must publish new GridFS files that match its run-local CSV output.
+The runner requires CMS, HLL and Spark SQL publishers that upload replacement files before cleaning up prior dashboard artifacts for the same analytics name. Each stage must publish new GridFS files that match its run-local CSV output.
 
-Reporting also requires local Ollama, its configured model, and an effective `LLM_MIN_NEW_FEEDBACK=100`. The runner preserves the reporting job’s configuration and does not pass `--include-small`. The current Scala job uses one threshold for both initial and incremental reports, and still reads the Spark SQL CSV snapshot. If the team needs distinct eligibility rules or a GridFS statistics reader, those changes belong to reporting. `--skip-llm` skips reporting only.
+After Spark SQL succeeds, the runner verifies the reporting snapshot in GridFS using the UUID logged by that run. Reporting uses the verified UUID and requires local Ollama, its configured model, and an effective `LLM_MIN_NEW_FEEDBACK=100`. The threshold applies to both initial and incremental reports. `--skip-llm` still verifies the snapshot and skips the reporting job.
 
 ## Outputs and failure recovery
 

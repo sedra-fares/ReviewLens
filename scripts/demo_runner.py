@@ -297,8 +297,28 @@ def require_safe_publisher():
     require(writer.is_file() and all("GridFSAnalyticsWriter.uploadCsvDirectory" in
             (root / f"{entry}.scala").read_text() for entry, _, _ in SCOPES.values()),
             "GridFS-enabled CMS, HLL and Spark SQL must be integrated before live replay.")
-    require(not re.search(r"\bdelete\s*\(", writer.read_text()),
-            "The current GridFS publisher deletes prior analytics artifacts. A non-deleting publisher is required.")
+    source = writer.read_text()
+    upload = re.search(r"\bbucket\.uploadFromStream\s*\(", source)
+    deletes = list(re.finditer(r"\bdelete\s*\(", source))
+    # Allow rollback of new uploads and scoped replacement after successful upload.
+    cleanup = re.search(
+        r'\.find\(new Document\("metadata\.analytics_name", analyticsName\)\).*?'
+        r'if \(!uploadedIds\.contains\(oldFile\.getObjectId\)\)\s*\{\s*'
+        r'bucket\.(?P<delete>delete)\(oldFile\.getObjectId\)',
+        source, re.S)
+    rollback = re.search(
+        r"uploadedIds\.foreach\s*\{\s*id\s*=>\s*try\s*\{\s*bucket\.(?P<delete>delete)\(id\)", source)
+    allowed = {match.start("delete") for match in (cleanup, rollback)
+               if match and upload and match.start() > upload.start()}
+    require(upload and all(match.start() in allowed for match in deletes),
+            "GridFS publisher must upload before scoped cleanup and roll back only new files on failure.")
+
+
+def published_snapshot_id(log):
+    ids = re.findall(r"^Spark SQL GridFS snapshot published: (.*)$", log, re.M)
+    require(len(ids) == 1 and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ids[0]),
+            "Spark SQL did not log exactly one valid published GridFS snapshot ID.")
+    return ids[0]
 
 
 def gridfs_inventory(db, names):
@@ -624,13 +644,15 @@ def run_live(env, sbt, source, reviews, windows, db, skip_llm):
                 began = time.monotonic()
                 verify_gridfs(db, Path(env[setting]), groups, previous)
                 stages.note(f"{stage} publication", "verified new GridFS content", began)
+            ensure_no_historical_run()
+            env["SPARKSQL_EXPECTED_SNAPSHOT_ID"] = published_snapshot_id(stages.text("spark-sql"))
+            stages.start("snapshot-verification", sbt + ["runMain reviewlens.llm.VerifySparkSqlSnapshot"])
+            stages.finish("snapshot-verification", timeout(env, "ANALYTICS", 1800))
             if skip_llm:
                 stages.note("reporting", "skipped by --skip-llm", time.monotonic())
             else:
-                manifest = Path(env["SPARKSQL_OUTPUT_PATH"]) / "_reviewlens_feedback_snapshot"
-                require(manifest.is_file() and HEX.fullmatch(manifest.read_text().strip()),
-                        "The current reporting job also requires a valid Spark SQL CSV snapshot manifest.")
                 ensure_no_historical_run()
+                env["LLM_MIN_NEW_FEEDBACK"] = "100"
                 stages.start("reporting", sbt + ["runMain reviewlens.llm.LlmReportJob --once"])
                 stages.finish("reporting", timeout(env, "LLM", 2700))
                 print(f"Reporting outcome: {llm_outcome(stages.text('reporting'))}.", flush=True)

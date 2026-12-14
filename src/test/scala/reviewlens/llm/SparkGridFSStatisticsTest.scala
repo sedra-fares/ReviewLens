@@ -102,8 +102,9 @@ object SparkGridFSStatisticsTest {
     val old = await(SparkCsvStatistics.load(root, () => Future.successful(fingerprint), () => membership))
     val scans = new java.util.concurrent.atomic.AtomicInteger
     def load(store: Store, actual: String = fingerprint,
-             liveIds: Map[String, Set[String]] = membership): Future[Map[String, ProductSnapshot]] =
-      SparkGridFSStatistics.load(() => SparkGridFSStatistics.read(store), () => {
+             liveIds: Map[String, Set[String]] = membership,
+             expectedSnapshot: Option[String] = None): Future[Map[String, ProductSnapshot]] =
+      SparkGridFSStatistics.load(() => SparkGridFSStatistics.read(store, expectedSnapshot), () => {
         scans.incrementAndGet()
         Future.successful(actual)
       }, () => liveIds)
@@ -141,6 +142,10 @@ object SparkGridFSStatisticsTest {
 
     val next = SparkSqlSnapshot.publish(store, root, fingerprint)(())
     assert(next != snapshot && store.files(snapshot).size == 6)
+    val beforeMismatch = scans.get()
+    rejected(load(store, expectedSnapshot = Some(snapshot)), "does not match the expected run")
+    assert(scans.get() == beforeMismatch, "A different publication should fail before scanning feedback")
+    assert(await(load(store, expectedSnapshot = Some(next))) == old)
     removeTree(root)
     assert(!Files.exists(root) && await(load(store)) == old, "Reporting must work without any local CSV files")
 
