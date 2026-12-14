@@ -218,13 +218,6 @@ object CountMinSketchAnalytics {
         outputPath,
         "cms_feedback_results"
       )
-      // Upload CMS Reviews results and evaluation metrics
-      GridFSAnalyticsWriter.uploadCsvDirectory(
-        "data/analytics/cms_results",
-        "cms_results"
-      )
-
-      println("CMS Reviews analytics uploaded to MongoDB GridFS")
 
       println("CMS analytics uploaded to MongoDB GridFS")
 

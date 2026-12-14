@@ -25,7 +25,7 @@ from dotenv import dotenv_values
 from gridfs import GridFSBucket
 from kafka import KafkaAdminClient, KafkaConsumer, TopicPartition
 from kafka.admin import NewTopic
-from kafka.errors import KafkaError
+from kafka.errors import KafkaConfigurationError, KafkaConnectionError, KafkaError, KafkaTimeoutError
 from pymongo import MongoClient
 
 RUN_ROOT = Path("target/demo-run")
@@ -315,7 +315,7 @@ def require_safe_publisher():
 
 
 def published_snapshot_id(log):
-    ids = re.findall(r"^Spark SQL GridFS snapshot published: (.*)$", log, re.M)
+    ids = re.findall(r"^(?:\[info\] )?Spark SQL GridFS snapshot published: (.*)$", log, re.M)
     require(len(ids) == 1 and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ids[0]),
             "Spark SQL did not log exactly one valid published GridFS snapshot ID.")
     return ids[0]
@@ -496,16 +496,22 @@ class Stages:
 
 
 def kafka_options(env):
-    return dict(bootstrap_servers=env["KAFKA_BOOTSTRAP_SERVERS"], request_timeout_ms=5000,
-                api_version_auto_timeout_ms=4000)
+    return dict(
+        bootstrap_servers=env["KAFKA_BOOTSTRAP_SERVERS"],
+        request_timeout_ms=5000
+    )
 
 
 def kafka_ready(env):
     try:
         with KafkaAdminClient(**kafka_options(env)) as admin:
             return bool(admin.describe_cluster().get("brokers"))
-    except (KafkaError, OSError):
+    except (KafkaConnectionError, KafkaTimeoutError, ConnectionError, TimeoutError):
         return False
+    except KafkaConfigurationError as error:
+        raise DemoError(f"Kafka readiness configuration error: {error}") from None
+    except KafkaError as error:
+        raise DemoError(f"Kafka readiness failed ({type(error).__name__}).") from None
 
 
 def kafka_preflight(env):

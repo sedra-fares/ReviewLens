@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,23 @@ def acknowledgments():
 
 
 class ValidationTests(unittest.TestCase):
+    def test_kafka_options_are_supported_by_installed_clients(self):
+        options = demo.kafka_options({"KAFKA_BOOTSTRAP_SERVERS": "localhost:9092"})
+        for client in (demo.KafkaAdminClient, demo.KafkaConsumer):
+            with self.subTest(client=client.__name__):
+                self.assertLessEqual(options.keys(), client.DEFAULT_CONFIG.keys())
+
+    def test_kafka_preflight_reports_configuration_failure(self):
+        env = {"KAFKA_BOOTSTRAP_SERVERS": "localhost:9092"}
+        with patch.object(demo, "KafkaAdminClient", side_effect=demo.KafkaConfigurationError("Unrecognized configs")):
+            with self.assertRaisesRegex(demo.DemoError, "Kafka readiness configuration error: .*Unrecognized configs"):
+                demo.kafka_preflight(env)
+
+    def test_kafka_readiness_allows_connection_timeout(self):
+        env = {"KAFKA_BOOTSTRAP_SERVERS": "localhost:9092"}
+        with patch.object(demo, "KafkaAdminClient", side_effect=demo.KafkaTimeoutError):
+            self.assertFalse(demo.kafka_ready(env))
+
     def test_all_approved_modes(self):
         for name, (_, counts) in demo.DATASETS.items():
             with self.subTest(mode=name):
@@ -145,14 +163,6 @@ class ValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(demo.DemoError, "upload before scoped cleanup"):
                     demo.require_safe_publisher()
 
-    def test_requires_one_snapshot_id_from_current_job_log(self):
-        snapshot = "12345678-abcd-4321-8765-0123456789ab"
-        publication = f"Spark SQL GridFS snapshot published: {snapshot}\n"
-        self.assertEqual(demo.published_snapshot_id("[info] running analytics\n" + publication), snapshot)
-        for log in ("", publication * 2, publication.replace(snapshot, "wrong-id")):
-            with self.assertRaisesRegex(demo.DemoError, "exactly one valid"):
-                demo.published_snapshot_id(log)
-
     def test_gridfs_verifies_fresh_file_inventory_and_bytes(self):
         db = Mock()
         db.__getitem__ = Mock()
@@ -177,6 +187,62 @@ class ValidationTests(unittest.TestCase):
             stages.start("mock-child", [sys.executable, "-c", "import os; print(os.environ['MONGODB_URI'])"])
             stages.finish("mock-child", 10)
             self.assertEqual(stages.text("mock-child").strip(), "<redacted>")
+
+
+class SnapshotLogTests(unittest.TestCase):
+    snapshot = "bce36c27-d43f-43e9-903b-93dd6cf248e2"
+    plain = f"Spark SQL GridFS snapshot published: {snapshot}\n"
+    prefixed = "[info] " + plain
+    malformed = prefixed.replace(snapshot, "wrong-id")
+    cases = (
+        ("unprefixed", "[info] running analytics\n" + plain, True),
+        ("prefixed", prefixed, True),
+        ("missing", "[info] running analytics\n", False),
+        ("malformed", malformed, False),
+        ("duplicate", plain + prefixed, False),
+        ("valid and malformed", plain + malformed, False),
+        ("valid and empty ID", plain + prefixed.replace(snapshot, ""), False),
+    )
+
+    def test_demo_snapshot_log(self):
+        for name, log, valid in self.cases:
+            with self.subTest(name=name):
+                if valid:
+                    self.assertEqual(demo.published_snapshot_id(log), self.snapshot)
+                else:
+                    with self.assertRaisesRegex(demo.DemoError, "exactly one valid"):
+                        demo.published_snapshot_id(log)
+
+    def test_historical_snapshot_log(self):
+        script = Path(__file__).with_name("run-historical.sh").read_text()
+        # Stub the entry points and run only the verification/reporting tail.
+        marker = "\nrun_stage analytics "
+        tail = script[script.index(marker):]
+        stub = """
+set -euo pipefail
+run=$1
+die() { echo "$*" >&2; exit 1; }
+run_stage() {
+    case "$1" in
+        snapshot-verification|reporting)
+            /bin/bash -c 'printf "%s %s\\n" "$1" "$SPARKSQL_EXPECTED_SNAPSHOT_ID"' stage "$1";;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, log, valid in self.cases:
+                with self.subTest(name=name):
+                    (Path(tmp) / "analytics.log").write_text(log)
+                    result = subprocess.run(["/bin/bash", "-c", stub + tail, "test", tmp],
+                                            capture_output=True, text=True, timeout=5)
+                    if valid:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.splitlines()[:2],
+                                         [f"{stage} {self.snapshot}" for stage in ("snapshot-verification", "reporting")])
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("exactly one valid", result.stderr)
+                        self.assertEqual(result.stdout, "")
 
 
 class OrchestrationTests(unittest.TestCase):
@@ -228,7 +294,7 @@ class OrchestrationTests(unittest.TestCase):
                 def text(self, name):
                     return {"nlp": "Integrated NLP MongoDB stream started!",
                             "event-time": "Streaming query started:",
-                            "spark-sql": f"Spark SQL GridFS snapshot published: {snapshot}\n",
+                            "spark-sql": f"[info] Spark SQL GridFS snapshot published: {snapshot}\n",
                             "producer": acknowledgments(), "reporting": ""}[name]
 
                 def alive(self, names):

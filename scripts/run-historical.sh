@@ -313,7 +313,7 @@ run_stage() {
   stage_pid=
 }
 run_stage analytics 'runMain reviewlens.analytics.SparkSQLAnalytics'
-publication=$(sed -n '/^Spark SQL GridFS snapshot published: /p' "$run/analytics.log")
+publication=$(sed -nE 's/^(\[info\] )?(Spark SQL GridFS snapshot published: .*)$/\2/p' "$run/analytics.log")
 [[ $publication =~ ^Spark\ SQL\ GridFS\ snapshot\ published:\ ([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$ ]] ||
   die "Spark SQL did not log exactly one valid published GridFS snapshot ID."
 export SPARKSQL_EXPECTED_SNAPSHOT_ID=${BASH_REMATCH[1]}
