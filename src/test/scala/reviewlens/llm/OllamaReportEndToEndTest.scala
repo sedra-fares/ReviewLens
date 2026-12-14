@@ -14,7 +14,7 @@ object OllamaReportEndToEndTest {
   private def await[A](work: Future[A]): A = Await.result(work, 150.seconds)
 
   def main(args: Array[String]): Unit = Using.resource(MongoClient(sys.env("MONGODB_URI"))) { mongo =>
-    val source = await(SparkCsvStatistics.fromEnvironment(mongo, sys.env))
+    val source = await(SparkGridFSStatistics.fromEnvironment(mongo, sys.env))
     val scope = ProductScope("B091JB6HQ7")
     val snapshot = source(scope.parentAsin)
     assert(snapshot.statistics.general == ReportStatistics(4, 3, 0))

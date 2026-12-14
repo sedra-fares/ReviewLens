@@ -32,8 +32,8 @@ object SparkCsvStatisticsAtlasTest {
     val collection = client.getDatabase(FeedbackSnapshot.database(sys.env))
       .getCollection(FeedbackSnapshot.collection(sys.env))
     val started = System.nanoTime()
-    val provider = await(SparkCsvStatistics.fromEnvironment(client, sys.env))
-    println(f"Atlas Spark CSV startup verification took ${(System.nanoTime() - started) / 1e9}%.3f s")
+    val provider = await(SparkGridFSStatistics.fromEnvironment(client, sys.env))
+    println(f"Atlas Spark SQL GridFS startup verification took ${(System.nanoTime() - started) / 1e9}%.3f s")
     assert(scans.get() == 1)
     val product = args.headOption.getOrElse("B091JB6HQ7")
     val feature = args.lift(1).getOrElse("speakers")
@@ -48,7 +48,7 @@ object SparkCsvStatisticsAtlasTest {
         case FeatureScope(_, name) => snapshot.statistics.features.toMap.apply(name)
       }
       assert(actual == ReportStatistics(expected(0), expected(1), expected(2)))
-      println(s"PASS Atlas Spark CSV reconciliation $scope counts=${expected.mkString(",")}")
+      println(s"PASS Atlas Spark SQL GridFS reconciliation $scope counts=${expected.mkString(",")}")
     }
     assert(snapshot.feedbackIds.size == snapshot.statistics.total.total)
     val repository = FeedbackRepository.fromEnvironment(client)
