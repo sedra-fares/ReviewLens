@@ -1,387 +1,264 @@
+import html
+from datetime import datetime, timezone
+
 import streamlit as st
+from pymongo.errors import PyMongoError
 
 from db import get_database
 
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
 REPORT_COLLECTION = "feature_reports"
+ISSUE_COLLECTION = "issues"
+SENTIMENT_FIELDS = ("positive_count", "negative_count", "neutral_count")
 
 
-# ============================================================
-# FETCH PRODUCT REPORTS
-# ============================================================
+def _has_product_scope(document, parent_asin):
+    return (
+        document.get("parent_asin") == parent_asin
+        and "feature_normalized" in document
+        and document["feature_normalized"] is None
+    )
+
 
 def fetch_product_reports(parent_asin: str) -> list[dict]:
-    """Fetch LLM reports for a specific product."""
-
-    database = get_database()
-    collection = database[REPORT_COLLECTION]
-
-    projection = {
-        "_id": 0,
-        "parent_asin": 1,
-        "feature_normalized": 1,
-        "positive_summary": 1,
-        "negative_summary": 1,
-        "recommendations": 1,
-        "statistics": 1,
-        "version": 1,
-        "generated_at": 1,
-        "submitted_feedback_ids": 1,
-        "analyzed_feedback_ids": 1,
-        "new_issue_ids": 1,
-    }
-
-    cursor = collection.find(
-        {"parent_asin": parent_asin},
-        projection,
-    ).sort("version", -1)
-
-    return list(cursor)
+    """Read product-wide report versions for the selected catalog product."""
+    collection = get_database()[REPORT_COLLECTION]
+    return list(collection.find({
+        "parent_asin": parent_asin,
+        "feature_normalized": {"$type": "null"},
+        "analyzed_feedback_ids": {"$exists": True},
+    }))
 
 
-# ============================================================
-# HELPERS
-# ============================================================
-
-def _safe_int(value) -> int:
-    """Convert MongoDB numeric values safely to int."""
-
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+def _nonblank_text(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
-def _get_statistics(report: dict) -> dict:
-    statistics = report.get("statistics") or {}
+def _get_statistics(report):
+    statistics = report.get("statistics")
+    if not isinstance(statistics, dict):
+        return None
 
-    positive = _safe_int(statistics.get("positive_count"))
-    negative = _safe_int(statistics.get("negative_count"))
-    neutral = _safe_int(statistics.get("neutral_count"))
+    counts = [statistics.get(field) for field in SENTIMENT_FIELDS]
+    if any(not isinstance(count, int) or isinstance(count, bool) or count < 0 for count in counts):
+        return None
+    return tuple(counts)
 
-    total = positive + negative + neutral
 
-    positive_percentage = (
-        (positive / total) * 100 if total else 0
+def _utc_timestamp(value):
+    # PyMongo decodes BSON dates as naive UTC by default.
+    return value.replace(tzinfo=timezone.utc) if value.utcoffset() is None else value.astimezone(timezone.utc)
+
+
+def _valid_report_versions(reports, parent_asin):
+    valid = []
+    for report in reports:
+        if not _has_product_scope(report, parent_asin):
+            continue
+
+        version = report.get("version")
+        generated_at = report.get("generated_at")
+        if (
+            not isinstance(version, int) or isinstance(version, bool) or version < 1
+            or not isinstance(generated_at, datetime)
+        ):
+            continue
+
+        counts = _get_statistics(report)
+        analyzed = report.get("analyzed_feedback_ids")
+        submitted = report.get("submitted_feedback_ids")
+        if counts is None or any(
+            not isinstance(ids, list) or not all(_nonblank_text(value) for value in ids)
+            for ids in (analyzed, submitted)
+        ):
+            continue
+
+        snapshot_ids = set(analyzed)
+        if sum(counts) != len(snapshot_ids) or not set(submitted).issubset(snapshot_ids):
+            continue
+
+        valid.append(report)
+
+    ordered = sorted(
+        valid,
+        key=lambda report: (
+            report["version"], _utc_timestamp(report["generated_at"]), str(report.get("_id", ""))
+        ),
+        reverse=True,
+    )
+    by_version = {}
+    for report in ordered:
+        by_version.setdefault(report["version"], report)
+    return list(by_version.values())
+
+
+def _render_report_text(title, value, unavailable):
+    st.html(f'<div class="report-section-label">{html.escape(title)}</div>')
+    if _nonblank_text(value):
+        st.html(f'<div class="report-summary">{html.escape(value)}</div>')
+    else:
+        st.caption(unavailable)
+
+
+def _render_recommendations(report):
+    values = report.get("recommendations")
+    items = [value for value in values if _nonblank_text(value)] if isinstance(values, list) else []
+    st.html('<div class="report-section-label">Recommendations</div>')
+    if items:
+        st.html("<ul>" + "".join(f"<li>{html.escape(value)}</li>" for value in items) + "</ul>")
+    else:
+        st.caption("No recommendations are available.")
+
+
+def _render_detected_issues(report):
+    title = "Initial Detected Issues" if report["version"] == 1 else "Newly Detected Issues"
+    st.html(f'<div class="report-section-label">{title}</div>')
+    st.caption(
+        "AI-detected issues from sampled customer feedback. These reports have not been "
+        "independently verified as product defects."
     )
 
-    negative_percentage = (
-        (negative / total) * 100 if total else 0
-    )
-
-    neutral_percentage = (
-        (neutral / total) * 100 if total else 0
-    )
-
-    return {
-        "positive": positive,
-        "negative": negative,
-        "neutral": neutral,
-        "total": total,
-        "positive_percentage": positive_percentage,
-        "negative_percentage": negative_percentage,
-        "neutral_percentage": neutral_percentage,
-    }
-
-
-# ============================================================
-# GENERAL PRODUCT FEEDBACK DESIGN
-# ============================================================
-
-def _render_general_feedback(report: dict):
-    """Render overall product feedback in one bordered card."""
-
-    statistics = _get_statistics(report)
-
-    positive_percentage = statistics["positive_percentage"]
-    negative_percentage = statistics["negative_percentage"]
-    neutral_percentage = statistics["neutral_percentage"]
-    total = statistics["total"]
-
-    # --------------------------------------------------------
-    # FEEDBACK CARD STYLING
-    # --------------------------------------------------------
-
-    st.html(
-        """
-        <style>
-        .feedback-bar {
-            display: flex;
-            width: 100%;
-            height: 40px;
-            border-radius: 12px;
-            overflow: hidden;
-            margin: 8px 0 24px;
-        }
-        .feedback-positive {
-            background-color: #16A34A;
-            color: white;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: 600;
-            font-size: 16px;
-            min-width: 0;
-        }
-        .feedback-negative {
-            background-color: #DC2626;
-            color: white;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: 600;
-            font-size: 16px;
-            min-width: 0;
-        }
-        .feedback-section-title {
-            color: #1D4ED8;
-            font-size: 17px;
-            font-weight: 700;
-            margin-top: 20px;
-            margin-bottom: 10px;
-        }
-        .feedback-text {
-            color: #334155;
-            font-size: 15px;
-            line-height: 1.8;
-            background: #F8FAFF;
-            border: 1px solid #E7EEF9;
-            border-radius: 12px;
-            padding: 14px 16px;
-        }
-        .feedback-footer {
-            color: #64748B;
-            font-size: 13px;
-            margin-top: 20px;
-            padding-top: 12px;
-            border-top: 1px solid #E7EEF9;
-        }
-        </style>
-        """
-    )
-
-    # All general feedback content is kept inside one Streamlit card.
-    with st.container(border=True):
-
-        # ----------------------------------------------------
-        # POSITIVE / NEGATIVE FEEDBACK BAR
-        # ----------------------------------------------------
-
-        st.html(
-            f"""
-            <div class="feedback-section-title">
-                Overall Sentiment Distribution
-            </div>
-            <div class="feedback-bar">
-                <div class="feedback-positive"
-                     style="width: {positive_percentage:.2f}%;">
-                    {positive_percentage:.0f}% Positive
-                </div>
-                <div class="feedback-negative"
-                     style="width: {negative_percentage:.2f}%;">
-                    {negative_percentage:.0f}% Negative
-                </div>
-            </div>
-            """
-        )
-
-        # ----------------------------------------------------
-        # POSITIVE SUMMARY
-        # ----------------------------------------------------
-
-        st.html(
-            '<div class="feedback-section-title">General positive feedback</div>'
-        )
-
-        positive_summary = report.get("positive_summary")
-
-        if positive_summary:
-            st.html(f'<div class="feedback-text">{positive_summary}</div>')
-        else:
-            st.info("No positive summary available.")
-
-        # ----------------------------------------------------
-        # NEGATIVE SUMMARY
-        # ----------------------------------------------------
-
-        st.html(
-            '<div class="feedback-section-title">General negative feedback</div>'
-        )
-
-        negative_summary = report.get("negative_summary")
-
-        if negative_summary:
-            st.html(f'<div class="feedback-text">{negative_summary}</div>')
-        else:
-            st.info("No negative summary available.")
-
-        # ----------------------------------------------------
-        # RECOMMENDATIONS
-        # ----------------------------------------------------
-
-        recommendations = report.get("recommendations") or []
-
-        if recommendations:
-            st.html(
-                '<div class="feedback-section-title">Recommendations</div>'
-            )
-
-            if isinstance(recommendations, list):
-                for recommendation in recommendations:
-                    st.markdown(f"- {recommendation}")
-            else:
-                st.write(recommendations)
-
-        # ----------------------------------------------------
-        # FOOTER
-        # ----------------------------------------------------
-
-        st.html(
-            f"""
-            <div class="feedback-footer">
-                Based on {total} analyzed feedback records.
-                Neutral: {neutral_percentage:.0f}%.
-            </div>
-            """
-        )
-
-
-# ============================================================
-# FEATURE REPORT DESIGN
-# ============================================================
-
-def _render_feature_report(report: dict):
-    """Render feature-specific LLM report in a clean white/blue card."""
-
-    feature = report.get("feature_normalized", "Unknown Feature")
-    statistics = _get_statistics(report)
-
-    st.html(
-        """
-        <style>
-        .feature-report-title { color: #17365D; font-size: 21px; font-weight: 750; margin: 4px 0 16px; }
-        .report-section-label { color: #1D4ED8; font-size: 15px; font-weight: 700; margin: 18px 0 8px; }
-        .report-summary { background: #F8FAFF; border: 1px solid #E4ECF8; border-radius: 12px; padding: 14px 16px; color: #334155; line-height: 1.75; }
-        </style>
-        """
-    )
-
-    with st.container(border=True):
-        st.html(f'<div class="feature-report-title">{feature}</div>')
-
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Positive", f'{statistics["positive_percentage"]:.0f}%', f'{statistics["positive"]} feedback')
-        col2.metric("Negative", f'{statistics["negative_percentage"]:.0f}%', f'{statistics["negative"]} feedback')
-        col3.metric("Total Feedback", statistics["total"])
-
-        positive_summary = report.get("positive_summary")
-        if positive_summary:
-            st.html('<div class="report-section-label">Positive Summary</div>')
-            st.html(f'<div class="report-summary">{positive_summary}</div>')
-
-        negative_summary = report.get("negative_summary")
-        if negative_summary:
-            st.html('<div class="report-section-label">Negative Summary</div>')
-            st.html(f'<div class="report-summary">{negative_summary}</div>')
-
-        recommendations = report.get("recommendations") or []
-        if recommendations:
-            st.html('<div class="report-section-label">Recommendations</div>')
-            if isinstance(recommendations, list):
-                for recommendation in recommendations:
-                    st.markdown(f"- {recommendation}")
-            else:
-                st.write(recommendations)
-
-
-# ============================================================
-# LLM REPORTS SECTION
-# ============================================================
-
-def render_llm_reports(parent_asin: str):
-    """Render overall and feature-level LLM reports."""
-
-    st.html(
-        """
-        <style>
-        div[data-testid="stExpander"] { border: 1px solid #DCE7F5; border-radius: 14px; }
-        div[data-testid="stMetric"] { background: #F8FAFF; border: 1px solid #E5EDF8; padding: 12px; border-radius: 12px; }
-        </style>
-        """
-    )
-    reports = fetch_product_reports(parent_asin)
-
-    if not reports:
-        st.info(
-            "No LLM reports are available for this product."
-        )
+    links = report.get("new_issue_ids")
+    if not isinstance(links, list):
+        st.caption("Issue links are unavailable for this report version.")
+        return
+    if not links:
+        st.caption("0 valid linked issues. No issues were linked to this report version.")
         return
 
-    # --------------------------------------------------------
-    # SEPARATE OVERALL AND FEATURE REPORTS
-    # --------------------------------------------------------
-
-    overall_reports = [
-        report
-        for report in reports
-        if report.get("feature_normalized") is None
-    ]
-
-    feature_reports = [
-        report
-        for report in reports
-        if report.get("feature_normalized")
-    ]
-
-    # --------------------------------------------------------
-    # OVERALL PRODUCT REPORT
-    # --------------------------------------------------------
-
-    if overall_reports:
-        latest_overall_report = overall_reports[0]
-
-        _render_general_feedback(
-            latest_overall_report
-        )
-    else:
-        st.info(
-            "No overall product feedback report is available."
-        )
-
-    # --------------------------------------------------------
-    # FEATURE REPORTS
-    # --------------------------------------------------------
-
-    if feature_reports:
-        with st.expander(
-            "Feature-level LLM Reports",
-            expanded=False,
-        ):
-            feature_options = sorted(
+    issue_ids = list(dict.fromkeys(value for value in links if _nonblank_text(value)))
+    parent_asin = report["parent_asin"]
+    issues = []
+    if issue_ids:
+        try:
+            issues = list(get_database()[ISSUE_COLLECTION].find(
                 {
-                    str(report["feature_normalized"])
-                    for report in feature_reports
-                }
+                    "_id": {"$in": issue_ids},
+                    "parent_asin": parent_asin,
+                    "feature_normalized": {"$type": "null"},
+                },
+                {"parent_asin": 1, "feature_normalized": 1, "name": 1, "description": 1},
+            ))
+        except PyMongoError:
+            st.warning("Linked issues could not be loaded.")
+            return
+
+    requested_ids = set(issue_ids)
+    by_id = {
+        issue["_id"]: issue for issue in issues
+        if _has_product_scope(issue, parent_asin)
+        and _nonblank_text(issue.get("_id")) and issue["_id"] in requested_ids
+        and _nonblank_text(issue.get("name")) and _nonblank_text(issue.get("description"))
+    }
+    ordered_issues = [by_id[issue_id] for issue_id in issue_ids if issue_id in by_id]
+    st.caption(f"{len(ordered_issues):,} valid linked issues in version {report['version']}.")
+    if len(by_id) != len(issue_ids) or not all(_nonblank_text(value) for value in links):
+        st.caption("Some linked issues are unavailable.")
+
+    state_key = f"issues_expanded_{parent_asin}_{report['version']}"
+    expanded = st.session_state.get(state_key, False)
+    displayed = ordered_issues if expanded else ordered_issues[:3]
+    if displayed:
+        cards = []
+        for issue in displayed:
+            label = issue["name"].replace("_", " ").title()
+            cards.append(
+                f'<div class="report-issue-card"><strong>{html.escape(label)}</strong>'
+                f'<span class="report-issue-description">{html.escape(issue["description"])}</span></div>'
             )
+        st.html('<div class="report-issues">' + "".join(cards) + "</div>")
+    if len(ordered_issues) > 3:
+        st.button(
+            "Show Less" if expanded else f"Show More ({len(ordered_issues) - 3})",
+            key=f"{state_key}_toggle",
+            on_click=st.session_state.__setitem__,
+            args=(state_key, not expanded),
+        )
 
-            selected_feature = st.selectbox(
-                "Select Feature",
-                options=feature_options,
-                key=f"llm_feature_{parent_asin}",
-            )
 
-            selected_reports = [
-                report
-                for report in feature_reports
-                if report.get("feature_normalized")
-                == selected_feature
-            ]
+def _render_snapshot_statistics(counts):
+    total = sum(counts)
+    if total:
+        labels = ("Positive", "Negative", "Neutral")
+        sentiment = " · ".join(
+            f"{label} {count:,} ({count / total:.2%})"
+            for label, count in zip(labels, counts)
+        )
+        st.caption(f"Snapshot sentiment · {sentiment}")
+    else:
+        st.caption("Snapshot sentiment percentages are unavailable for an empty snapshot.")
 
-            if selected_reports:
-                _render_feature_report(
-                    selected_reports[0]
-                )
+
+def _render_general_feedback(report, cumulative_submitted):
+    """Render a product-wide report from its stored snapshot and evidence metadata."""
+    counts = _get_statistics(report)
+    generated_at = _utc_timestamp(report["generated_at"]).strftime("%Y-%m-%d %H:%M UTC")
+    submitted = len(set(report["submitted_feedback_ids"]))
+
+    st.html("""
+        <style>
+        .report-section-label { color: #1D4ED8; font-size: 15px; font-weight: 700; margin: 10px 0 6px; }
+        .report-summary {
+            background: #F8FAFF; border: 1px solid #E4ECF8; border-radius: 12px;
+            padding: 12px 14px; color: #334155; line-height: 1.65; white-space: pre-wrap;
+        }
+        .report-issues { color: #334155; display: grid; gap: 6px; }
+        .report-issue-card {
+            background: #F8FAFF; border: 1px solid #E4ECF8; border-radius: 8px;
+            padding: 7px 10px;
+        }
+        .report-issue-description { display: block; white-space: pre-wrap; }
+        </style>
+    """)
+
+    with st.container(border=True):
+        st.markdown(f"**Report version {report['version']}** · Generated {generated_at}")
+        st.markdown(
+            f"**Full feedback snapshot:** {sum(counts):,} · "
+            f"**Submitted in this version:** {submitted:,} · "
+            f"**Cumulative distinct submitted:** {cumulative_submitted:,}"
+        )
+        _render_snapshot_statistics(counts)
+        st.caption(
+            "Statistics reflect the full feedback snapshot. AI-generated insights are based on "
+            "sampled feedback and, where applicable, previous report context."
+        )
+        _render_report_text("Positive Summary", report.get("positive_summary"), "No positive summary is available.")
+        _render_report_text("Negative Summary", report.get("negative_summary"), "No negative summary is available.")
+        _render_detected_issues(report)
+        _render_recommendations(report)
+
+
+def _render_feature_report(report: dict):
+    """Render a stored feature report when feature reports are enabled."""
+    feature = report.get("feature_normalized")
+    counts = _get_statistics(report)
+    if not _nonblank_text(feature) or counts is None:
+        st.info("This feature report is unavailable.")
+        return
+
+    with st.container(border=True):
+        st.html(f'<div class="report-section-label">{html.escape(feature)}</div>')
+        _render_snapshot_statistics(counts)
+        _render_report_text("Positive Summary", report.get("positive_summary"), "No positive summary is available.")
+        _render_report_text("Negative Summary", report.get("negative_summary"), "No negative summary is available.")
+        _render_recommendations(report)
+
+
+def render_llm_reports(parent_asin: str):
+    """Render the latest valid product-wide report and its linked issues."""
+    try:
+        reports = fetch_product_reports(parent_asin)
+    except PyMongoError:
+        st.warning("AI product reports could not be loaded.")
+        return
+
+    versions = _valid_report_versions(reports, parent_asin)
+    if not versions:
+        st.info("No valid AI product report is available for this product.")
+        return
+
+    cumulative_ids = {
+        feedback_id for report in versions for feedback_id in report["submitted_feedback_ids"]
+    }
+    _render_general_feedback(versions[0], len(cumulative_ids))

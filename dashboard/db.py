@@ -106,6 +106,11 @@ def get_feedback_collection() -> Collection:
     return database["feedback"]
 
 
+def get_review_windows_collection() -> Collection:
+    """Return the production Spark event-time collection."""
+    return get_mongo_client()[DEFAULT_DATABASE_NAME]["review_windows"]
+
+
 def get_collection(collection_name: str) -> Collection:
     """
     Return a collection by its name.

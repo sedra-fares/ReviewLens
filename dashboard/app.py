@@ -5,7 +5,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from db import get_reviews_collection
+from db import get_feedback_collection, get_reviews_collection
 from product_intelligence import render_product_intelligence
 
 
@@ -500,41 +500,32 @@ def get_product_review_count(parent_asin):
     )
 
 
-def get_brand_review_count(brand):
-    """Count reviews associated with a brand."""
-
-    if not brand:
-        return 0
-
-    reviews_collection = get_reviews_collection_cached()
-
-    return reviews_collection.count_documents(
-        {"brand": brand}
+def get_brand_review_count(parent_asins):
+    """Count review documents for the selected brand's catalog products."""
+    return get_reviews_collection_cached().count_documents(
+        {"parent_asin": {"$in": parent_asins}}
     )
 
 
-def get_brand_average_rating(brand):
-    """
-    Calculate the average rating for a brand using its reviews.
+def get_brand_feedback_count(parent_asins):
+    """Count feedback documents for the selected brand's catalog products."""
+    return get_feedback_collection().count_documents(
+        {"parent_asin": {"$in": parent_asins}}
+    )
 
-    The calculation uses the existing MongoDB reviews collection.
-    """
 
-    if not brand:
-        return None
-
-    reviews_collection = get_reviews_collection_cached()
-
+def get_brand_average_rating(parent_asins):
+    """Average valid review ratings for the selected brand's catalog products."""
     result = list(
-        reviews_collection.aggregate(
+        get_reviews_collection_cached().aggregate(
             [
-                {"$match": {"brand": brand}},
                 {
                     "$match": {
-                        "rating": {
-                            "$exists": True,
-                            "$ne": None,
-                        }
+                        "parent_asin": {"$in": parent_asins},
+                        "rating": {"$gte": 1, "$lte": 5},
+                        "$expr": {
+                            "$in": [{"$type": "$rating"}, ["int", "long"]]
+                        },
                     }
                 },
                 {
@@ -631,12 +622,12 @@ if st.session_state.current_page == "Brands":
     search_query = st.text_input(
         "Search brands",
         placeholder="Enter a brand name...",
-    )
+    ).strip().lower()
 
     filtered_brands = [
         brand
         for brand in brands
-        if search_query.lower() in brand.lower()
+        if search_query in brand.lower()
     ]
 
     if not filtered_brands:
@@ -747,13 +738,12 @@ elif st.session_state.current_page == "Brand Overview":
         [],
     )
 
-    brand_review_count = get_brand_review_count(
-        selected_brand
+    brand_parent_asins = sorted(
+        {asin for product in brand_products if (asin := get_product_asin(product))}
     )
-
-    brand_average_rating = get_brand_average_rating(
-        selected_brand
-    )
+    brand_review_count = get_brand_review_count(brand_parent_asins)
+    brand_feedback_count = get_brand_feedback_count(brand_parent_asins)
+    brand_average_rating = get_brand_average_rating(brand_parent_asins)
 
     average_rating_display = (
         f"⭐ {brand_average_rating:.2f} / 5"
@@ -762,7 +752,7 @@ elif st.session_state.current_page == "Brand Overview":
     )
 
     # Brand overview metrics
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
+    metric_col1, metric_col2, metric_col3, metric_col4 = st.columns(4)
 
     with metric_col1:
         render_html(
@@ -784,7 +774,7 @@ elif st.session_state.current_page == "Brand Overview":
         f"""
             <div class="overview-card">
                 <div class="overview-label">
-                    Total Reviews / Feedback
+                    Total Reviews
                 </div>
 
                 <div class="overview-value">
@@ -795,6 +785,21 @@ elif st.session_state.current_page == "Brand Overview":
     )
 
     with metric_col3:
+        render_html(
+            f"""
+            <div class="overview-card">
+                <div class="overview-label">
+                    Total Feedback
+                </div>
+
+                <div class="overview-value">
+                    {brand_feedback_count:,}
+                </div>
+            </div>
+            """
+        )
+
+    with metric_col4:
         render_html(
         f"""
             <div class="overview-card">
