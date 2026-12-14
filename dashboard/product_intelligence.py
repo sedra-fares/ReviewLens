@@ -1,11 +1,15 @@
 import html
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
 import pandas as pd
 import streamlit as st
 import altair as alt
+from pymongo.errors import PyMongoError
 
 from analytics import render_analytics
 from reports import render_llm_reports
-from db import get_reviews_collection, get_feedback_collection
+from db import get_feedback_collection, get_review_windows_collection, get_reviews_collection
 
 
 # ============================================================
@@ -18,6 +22,14 @@ LIGHT_BLUE = "#EFF6FF"
 GREEN = "#16A34A"
 RED = "#DC2626"
 GRAY = "#64748B"
+FEATURE_SENTIMENTS = ["Positive", "Negative", "Neutral", "Other"]
+SENTIMENT_COLORS = [GREEN, RED, GRAY, "#B45309"]
+MIN_FEATURE_MENTIONS = 2
+REVIEW_WINDOW_DURATION = timedelta(days=90)
+RATING_WINDOW_FIELDS = {
+    f"rating_{number}_count": f"{number} {'star' if number == 1 else 'stars'}"
+    for number in range(1, 6)
+}
 
 
 def _safe_text(value, fallback="Not available"):
@@ -64,23 +76,20 @@ def _get_product_image(product):
     return None
 
 
-def _metric_card(label, value, description=None):
-    description_html = (
-        f'<div class="metric-description">{html.escape(str(description))}</div>'
-        if description
-        else ""
-    )
-
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-label">{html.escape(str(label))}</div>
-            <div class="metric-value">{html.escape(str(value))}</div>
-            {description_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def _render_metric_cards(metrics):
+    cards = []
+    for label, value, description in metrics:
+        description_html = (
+            f'<div class="metric-description">{html.escape(description)}</div>'
+            if description else ""
+        )
+        cards.append(
+            f'<div class="metric-card">'
+            f'<div class="metric-label">{html.escape(label)}</div>'
+            f'<div class="metric-value">{html.escape(str(value))}</div>'
+            f'{description_html}</div>'
+        )
+    st.html('<div class="metric-grid">' + "".join(cards) + "</div>")
 
 
 def _section_title(title, subtitle=None):
@@ -125,26 +134,20 @@ def _normalize_sentiment(value):
 
 
 def _prepare_feature_feedback(feedback_df):
-    if feedback_df.empty or "feature_normalized" not in feedback_df.columns:
+    required_columns = {"feature_normalized", "feedback_type"}
+    if feedback_df.empty or not required_columns.issubset(feedback_df.columns):
         return pd.DataFrame()
 
-    df = feedback_df.copy()
-
-    df["feature_normalized"] = (
-        df["feature_normalized"].fillna("").astype(str).str.strip()
+    names = feedback_df["feature_normalized"].map(
+        lambda value: value.strip() if isinstance(value, str) else ""
     )
-
-    df = df[df["feature_normalized"] != ""]
-
-    if "feedback_type" in df.columns:
-        allowed_types = ["feature", "feature_feedback"]
-        df = df[
-            df["feedback_type"]
-            .fillna("")
-            .astype(str)
-            .str.lower()
-            .isin(allowed_types)
-        ]
+    accepted_type = feedback_df["feedback_type"].map(
+        lambda value: isinstance(value, str)
+        and value.lower() in {"feature", "feature_feedback"}
+    )
+    valid_feature = names.ne("") & accepted_type
+    df = feedback_df.loc[valid_feature].copy()
+    df["feature_normalized"] = names.loc[valid_feature]
 
     if "sentiment" in df.columns:
         df["sentiment_label"] = df["sentiment"].apply(_normalize_sentiment)
@@ -154,48 +157,56 @@ def _prepare_feature_feedback(feedback_df):
     return df
 
 
-def _render_feature_sentiment(feature_df):
-    _section_title(
-        "Feature-level Sentiment Analysis",
-        "Explore customer sentiment for the most discussed product features.",
-    )
-
+def _summarize_recurring_features(feature_df):
     if feature_df.empty:
-        st.info("No feature-level sentiment data is available.")
-        return
+        return pd.DataFrame(
+            columns=["feature_normalized", *FEATURE_SENTIMENTS, "Feature Feedback Mentions"]
+        )
 
     summary = (
         feature_df.groupby(["feature_normalized", "sentiment_label"])
         .size()
         .unstack(fill_value=0)
+        .reindex(columns=FEATURE_SENTIMENTS, fill_value=0)
+    )
+    summary["Feature Feedback Mentions"] = summary.sum(axis=1)
+    return (
+        summary.loc[summary["Feature Feedback Mentions"] >= MIN_FEATURE_MENTIONS]
+        .reset_index()
+        .sort_values(
+            ["Feature Feedback Mentions", "feature_normalized"],
+            ascending=[False, True],
+        )
     )
 
-    for sentiment in ["Positive", "Negative", "Neutral", "Other"]:
-        if sentiment not in summary.columns:
-            summary[sentiment] = 0
 
-    summary["Total"] = summary[
-        ["Positive", "Negative", "Neutral", "Other"]
-    ].sum(axis=1)
-
-    summary = summary.sort_values("Total", ascending=False)
-
+def _displayed_features(summary, key):
     top_n = 10
-    display_count = top_n
+    if len(summary) > top_n and st.checkbox(
+        f"Show More ({len(summary) - top_n} additional features)", key=key
+    ):
+        return summary
+    return summary.head(top_n)
 
-    if len(summary) > top_n:
-        show_all = st.checkbox(
-            f"Show More ({len(summary) - top_n} additional features)",
-            key="feature_sentiment_show_more",
-        )
-        if show_all:
-            display_count = len(summary)
 
-    displayed = summary.head(display_count).reset_index()
+def _render_feature_sentiment(summary):
+    _section_title(
+        "Feature-level Sentiment Analysis",
+        "Explore customer sentiment for the most discussed product features.",
+    )
+
+    if summary.empty:
+        st.info("No recurring features are available for sentiment analysis.")
+        return
+
+    displayed = _displayed_features(summary, "feature_sentiment_show_more")
+    sentiments = (
+        FEATURE_SENTIMENTS if displayed["Other"].any() else FEATURE_SENTIMENTS[:-1]
+    )
 
     chart_df = displayed.melt(
         id_vars=["feature_normalized"],
-        value_vars=["Positive", "Negative", "Neutral"],
+        value_vars=sentiments,
         var_name="Sentiment",
         value_name="Mentions",
     )
@@ -216,8 +227,8 @@ def _render_feature_sentiment(feature_df):
             color=alt.Color(
                 "Sentiment:N",
                 scale=alt.Scale(
-                    domain=["Positive", "Negative", "Neutral"],
-                    range=[GREEN, RED, GRAY],
+                    domain=sentiments,
+                    range=SENTIMENT_COLORS[:len(sentiments)],
                 ),
                 legend=alt.Legend(title="Sentiment"),
             ),
@@ -230,47 +241,33 @@ def _render_feature_sentiment(feature_df):
 
     st.caption(
         "Counts represent stored feature feedback. "
-        "Positive and negative mentions are shown separately."
+        "Missing or unrecognized sentiment is grouped as Other."
     )
 
 
-def _render_feature_importance(feature_df):
+def _render_feature_importance(summary):
     _section_title(
         "Feature Importance and Customer Interest",
         "Features are ranked by how frequently customers mention them.",
     )
 
-    if feature_df.empty:
-        st.info("No feature mention data is available.")
+    if summary.empty:
+        st.info("No recurring features are available to rank.")
         return
 
-    counts = (
-        feature_df["feature_normalized"]
-        .value_counts()
-        .rename_axis("Feature")
-        .reset_index(name="Customer Mentions")
+    displayed = _displayed_features(summary, "feature_importance_show_more").rename(
+        columns={"feature_normalized": "Feature"}
     )
 
-    top_n = 10
-    display_count = top_n
-
-    if len(counts) > top_n:
-        show_all = st.checkbox(
-            f"Show More ({len(counts) - top_n} additional features)",
-            key="feature_importance_show_more",
-        )
-        if show_all:
-            display_count = len(counts)
-
-    displayed = counts.head(display_count)
-
     chart = (
-        alt.Chart(displayed)
+        alt.Chart(displayed[["Feature", "Feature Feedback Mentions"]])
         .mark_bar(color=BLUE, cornerRadiusEnd=4)
         .encode(
-            x=alt.X("Customer Mentions:Q", title="Number of Mentions"),
-            y=alt.Y("Feature:N", sort="-x", title="Feature"),
-            tooltip=["Feature", "Customer Mentions"],
+            x=alt.X("Feature Feedback Mentions:Q", title="Number of Mentions"),
+            y=alt.Y(
+                "Feature:N", sort=displayed["Feature"].tolist(), title="Feature"
+            ),
+            tooltip=["Feature", "Feature Feedback Mentions"],
         )
         .properties(height=max(300, len(displayed) * 36))
     )
@@ -284,137 +281,344 @@ def _render_feature_importance(feature_df):
     )
 
 
-def _render_sentiment_trends(feedback_df, feature_df):
-    _section_title(
-        "Feature Sentiment Trends Over Time",
-        "Analyze how customer sentiment changes over time for a feature or the product overall.",
-    )
+def _render_product_sentiment_overview(parent_asin, feedback, feature_df):
+    with st.container(border=True):
+        st.markdown("**Product Sentiment Overview**")
+        scope = st.radio(
+            "Sentiment Scope",
+            ["Overall", "Feature", "General"],
+            horizontal=True,
+            key=f"product_sentiment_scope_{parent_asin}",
+            label_visibility="collapsed",
+        )
+        if scope == "Feature":
+            counts = Counter(feature_df.get("sentiment_label", ()))
+        else:
+            counts = Counter(
+                _normalize_sentiment(row.get("sentiment"))
+                for row in feedback
+                if scope == "Overall" or row.get("feedback_type") == "general"
+            )
 
-    if feedback_df.empty or "event_timestamp" not in feedback_df.columns:
-        st.info("Timestamp data is not available for sentiment trends.")
-        return
+        if counts:
+            _render_sentiment_breakdown(counts)
+        else:
+            st.caption(f"No feedback mentions are available in the {scope.lower()} scope.")
 
-    trend_df = feedback_df.copy()
 
-    trend_df["event_timestamp"] = pd.to_datetime(
-        trend_df["event_timestamp"],
-        errors="coerce",
-        utc=True,
-    )
-
-    trend_df = trend_df.dropna(subset=["event_timestamp"])
-
-    if trend_df.empty or "sentiment" not in trend_df.columns:
-        st.info("Sentiment data is not available for trends.")
-        return
-
-    trend_df["sentiment_label"] = trend_df["sentiment"].apply(
-        _normalize_sentiment
-    )
-
-    trend_df = trend_df[
-        trend_df["sentiment_label"].isin(["Positive", "Negative", "Neutral"])
+def _render_sentiment_breakdown(counts):
+    sentiments = [
+        label for label in FEATURE_SENTIMENTS
+        if label in ("Positive", "Negative") or counts[label]
     ]
-
-    if trend_df.empty:
-        st.info("No valid sentiment records were found.")
-        return
-
-    trend_scope = st.radio(
-        "Trend Scope",
-        options=["Product-level", "Feature-level"],
-        horizontal=True,
-        key="trend_scope_selector",
+    total = sum(counts.values())
+    sentiment_data = pd.DataFrame([
+        {"Sentiment": label, "Mentions": counts[label], "Share": counts[label] / total}
+        for label in sentiments
+    ])
+    colors = dict(zip(FEATURE_SENTIMENTS, SENTIMENT_COLORS))
+    donut = (
+        alt.Chart(sentiment_data)
+        .mark_arc(innerRadius=40, outerRadius=58)
+        .encode(
+            theta=alt.Theta("Mentions:Q"),
+            color=alt.Color(
+                "Sentiment:N",
+                scale=alt.Scale(domain=sentiments, range=[colors[label] for label in sentiments]),
+                legend=None,
+            ),
+            tooltip=[
+                alt.Tooltip("Sentiment:N"),
+                alt.Tooltip("Mentions:Q", title="Feedback mentions", format=",d"),
+                alt.Tooltip("Share:Q", title="Share in selected scope", format=".2%"),
+            ],
+        )
     )
+    center = alt.Chart(pd.DataFrame({"Total": [f"{total:,}"]})).mark_text(
+        color=DARK_BLUE, fontSize=19, fontWeight="bold"
+    ).encode(text="Total:N")
+    chart_col, counts_col = st.columns([1, 2], vertical_alignment="center")
+    with chart_col:
+        st.altair_chart((donut + center).properties(height=126), use_container_width=True)
+    with counts_col:
+        rows = [
+            f'<li><span class="sentiment-swatch" style="background:{colors[label]}"></span>'
+            f'<strong>{label}</strong> · {counts[label]:,} mentions ({counts[label] / total:.2%})</li>'
+            for label in sentiments
+        ]
+        st.html('<ul class="sentiment-breakdown">' + "".join(rows) + "</ul>")
+        st.caption("Percentages use all feedback mentions in the selected scope.")
+        if counts["Other"]:
+            st.caption("Other includes missing or unrecognized sentiment.")
 
-    if trend_scope == "Feature-level":
-        if feature_df.empty:
-            st.info("No normalized features are available.")
+
+def _utc_datetime(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("The timestamp must include a time zone.")
+    return value.astimezone(timezone.utc)
+
+
+def _sentiment_period_bounds(event_time, interval):
+    day = event_time.replace(hour=0, minute=0, second=0, microsecond=0)
+    if interval == "Weekly":
+        start = day - timedelta(days=day.weekday())
+        return start, start + timedelta(days=7)
+
+    months = 1 if interval == "Monthly" else 3
+    month_offset = ((day.month - 1) // months) * months
+    start = day.replace(month=month_offset + 1, day=1)
+    year_offset, end_month = divmod(month_offset + months, 12)
+    return start, start.replace(year=start.year + year_offset, month=end_month + 1)
+
+
+def _sentiment_trend_periods(mentions, interval):
+    """Group dated feedback mentions into observed UTC calendar periods."""
+    buckets = {}
+    for timestamp, sentiment in mentions:
+        try:
+            bounds = _sentiment_period_bounds(_utc_datetime(timestamp), interval)
+        except (ValueError, OverflowError):
+            continue
+        buckets.setdefault(bounds, Counter())[sentiment] += 1
+
+    periods = []
+    segment = 0
+    previous_end = None
+    for (start, end), counts in sorted(buckets.items()):
+        if previous_end is not None and start != previous_end:
+            segment += 1
+        total = sum(counts.values())
+        periods.append({
+            "period_start": start,
+            "period_start_utc": start.isoformat().replace("+00:00", "Z"),
+            "period_end_utc": end.isoformat().replace("+00:00", "Z"),
+            "segment": segment,
+            "total_feedback": total,
+            "positive_feedback": counts["Positive"],
+            "negative_feedback": counts["Negative"],
+            "positive_rate": counts["Positive"] / total,
+            "negative_rate": counts["Negative"] / total,
+            "sample_size": f"n={total:,}",
+        })
+        previous_end = end
+    return periods
+
+
+def _render_sentiment_trends(parent_asin, feedback, feature_df, recurring_features):
+    _section_title("Sentiment Trends Over Time")
+    st.caption(
+        "Source: MongoDB feedback. The dashboard groups feedback mentions by UTC calendar period. "
+        "The Spark analysis below uses stored review counts and ratings in fixed 90-day windows."
+    )
+    scope = st.radio("Trend Scope", ["Product-level", "Feature-level"], horizontal=True)
+    if scope == "Feature-level":
+        if recurring_features.empty:
+            st.info("No recurring features are available for this product.")
             return
 
-        feature_options = (
-            feature_df["feature_normalized"]
-            .value_counts()
-            .index.tolist()
-        )
-
-        selected_feature = st.selectbox(
+        feature = st.selectbox(
             "Select Feature",
-            options=feature_options,
-            key="trend_feature_selector",
+            options=recurring_features["feature_normalized"].tolist(),
+            key=f"trend_feature_{parent_asin}",
+        )
+        selected = feature_df.loc[feature_df["feature_normalized"].eq(feature)]
+        mentions = selected.reindex(columns=["event_timestamp", "sentiment_label"]).itertuples(
+            index=False, name=None
+        )
+    else:
+        selected = feedback
+        mentions = (
+            (row.get("event_timestamp"), _normalize_sentiment(row.get("sentiment")))
+            for row in feedback
         )
 
-        trend_df = trend_df[
-            trend_df["feature_normalized"] == selected_feature
-        ]
-
-        chart_title = f"Sentiment Trends: {selected_feature}"
-
-    else:
-        chart_title = "Overall Product Sentiment Trends"
-
-    interval = st.selectbox(
-        "Time Interval",
-        options=["Quarterly", "Monthly", "Weekly"],
-        index=0,
-        key="trend_interval_selector",
-    )
-
-    frequency_mapping = {
-        "Quarterly": "Q",
-        "Monthly": "M",
-        "Weekly": "W",
-    }
-
-    trend_df["period"] = (
-        trend_df["event_timestamp"]
-        .dt.to_period(frequency_mapping[interval])
-        .astype(str)
-    )
-
-    grouped = (
-        trend_df.groupby(["period", "sentiment_label"])
-        .size()
-        .reset_index(name="Mentions")
-    )
-
-    if grouped.empty:
-        st.info("No trend data is available for this selection.")
+    interval = st.selectbox("Time Interval", ["Quarterly", "Monthly", "Weekly"])
+    periods = _sentiment_trend_periods(mentions, interval)
+    skipped = len(selected) - sum(period["total_feedback"] for period in periods)
+    if skipped:
+        st.caption(f"Excluded {skipped:,} mentions without a valid event timestamp.")
+    if not periods:
+        st.info("No dated feedback mentions are available for this selection.")
         return
 
+    latest = periods[-1]
+    st.markdown(
+        f"**Latest positive feedback rate:** {latest['positive_rate']:.1%} "
+        f"({latest['positive_feedback']:,} of {latest['total_feedback']:,} mentions)"
+    )
+    if len(periods) > 1:
+        change = (latest["positive_rate"] - periods[0]["positive_rate"]) * 100
+        st.caption(f"Change from first to latest observed period: {change:+.1f} percentage points.")
+
+    chart = alt.Chart(pd.DataFrame(periods)).encode(
+        x=alt.X("period_start:T", title="Period start (UTC)", scale=alt.Scale(type="utc"),
+                axis=alt.Axis(format="%d %b %Y" if interval == "Weekly" else "%b %Y", labelOverlap=True)),
+    )
+    rate_axis = alt.Axis(format="%")
+    rate_scale = alt.Scale(domain=[0, 1])
+    line = (
+        chart.transform_fold(["positive_rate", "negative_rate"], as_=["rate_type", "rate"])
+        .transform_calculate(Sentiment="datum.rate_type === 'positive_rate' ? 'Positive' : 'Negative'")
+        .mark_line(point=True)
+        .encode(
+            y=alt.Y("rate:Q", title="Share of feedback", scale=rate_scale, axis=rate_axis),
+            color=alt.Color("Sentiment:N", scale=alt.Scale(domain=["Positive", "Negative"], range=[GREEN, RED])),
+            detail="segment:N",
+            order="period_start:T",
+            tooltip=[
+                alt.Tooltip("period_start_utc:N", title="Period start (UTC)"),
+                alt.Tooltip("period_end_utc:N", title="Period end (UTC)"),
+                alt.Tooltip("total_feedback:Q", title="Total feedback", format=",d"),
+                alt.Tooltip("positive_feedback:Q", title="Positive feedback", format=",d"),
+                alt.Tooltip("negative_feedback:Q", title="Negative feedback", format=",d"),
+                alt.Tooltip("positive_rate:Q", title="Positive feedback rate", format=".1%"),
+                alt.Tooltip("negative_rate:Q", title="Negative feedback rate", format=".1%"),
+            ],
+        )
+    )
+    labels = (
+        chart.transform_calculate(label_rate="max(datum.positive_rate, datum.negative_rate)")
+        .mark_text(dy=-10, color=GRAY)
+        .encode(
+            y=alt.Y("label_rate:Q", title="Share of feedback", scale=rate_scale, axis=rate_axis),
+            text="sample_size:N",
+        )
+    )
+    st.altair_chart((line + labels).properties(height=235), use_container_width=True)
+    st.caption(
+        "n is the number of feedback mentions in each observed period. "
+        "Percentages use all dated mentions in the selected scope, including Neutral and Other."
+    )
+
+
+def _prepare_review_windows(records, parent_asin):
+    """Validate persisted windows without replacing or deriving any counts."""
+    windows = []
+    seen_ids = set()
+    for record in records:
+        window_id = record.get("window_id")
+        if (
+            record.get("parent_asin") != parent_asin
+            or not isinstance(window_id, str)
+            or not window_id.strip()
+            or window_id in seen_ids
+            or record.get("window_duration") != "90 days"
+        ):
+            continue
+
+        try:
+            start = _utc_datetime(record.get("window_start"))
+            end = _utc_datetime(record.get("window_end"))
+        except (ValueError, OverflowError):
+            continue
+        if end - start != REVIEW_WINDOW_DURATION:
+            continue
+
+        total = record.get("review_count")
+        ratings = {field: record.get(field) for field in RATING_WINDOW_FIELDS}
+        counts = [total, *ratings.values()]
+        if any(not isinstance(count, int) or isinstance(count, bool) or count < 0 for count in counts):
+            continue
+        if sum(ratings.values()) != total:
+            continue
+
+        windows.append({
+            "window_id": window_id,
+            "window_start": start,
+            "window_end": end,
+            "window_start_utc": start.isoformat().replace("+00:00", "Z"),
+            "window_end_utc": end.isoformat().replace("+00:00", "Z"),
+            "review_count": total,
+            **ratings,
+        })
+        seen_ids.add(window_id)
+
+    return sorted(windows, key=lambda window: (window["window_start"], window["window_id"]))
+
+
+def _render_review_activity(parent_asin):
+    _section_title(
+        "Review Activity & Rating Distribution Over Time",
+        "Review counts by rating for the stored 90-day windows.",
+    )
+    st.caption(
+        "Processing: Spark Structured Streaming · Window duration: 90 days · "
+        "Configured watermark: 7 days · Source: MongoDB review_windows"
+    )
+
+    projection = {
+        "_id": 0,
+        "parent_asin": 1,
+        "window_id": 1,
+        "window_start": 1,
+        "window_end": 1,
+        "window_duration": 1,
+        "review_count": 1,
+        **dict.fromkeys(RATING_WINDOW_FIELDS, 1),
+    }
+    try:
+        records = list(get_review_windows_collection().find({"parent_asin": parent_asin}, projection))
+    except PyMongoError:
+        st.warning("Stored review windows could not be loaded.")
+        return
+
+    windows = _prepare_review_windows(records, parent_asin)
+    skipped = len(records) - len(windows)
+    if skipped:
+        st.warning(f"Skipped {skipped:,} invalid review window records.")
+    if not windows:
+        st.info("No valid Spark review windows are available for this product.")
+        return
+
+    window_data = pd.DataFrame(windows).rename(columns=RATING_WINDOW_FIELDS)
+    rating_labels = list(RATING_WINDOW_FIELDS.values())
+    domain_length = max(window["window_end"] for window in windows) - windows[0]["window_start"]
+    if domain_length >= timedelta(days=365):
+        time_axis = alt.Axis(format="%Y", tickCount=alt.TimeIntervalStep(interval="year", step=1))
+    else:
+        time_axis = alt.Axis(format="%b %Y", labelOverlap=True)
     chart = (
-        alt.Chart(grouped)
-        .mark_line(point=alt.OverlayMarkDef(size=80), strokeWidth=3)
+        alt.Chart(window_data)
+        .transform_fold(rating_labels, as_=["Rating", "Rating Count"])
+        .transform_stack(
+            stack="Rating Count",
+            groupby=["window_id"],
+            offset="zero",
+            sort=[alt.SortField("Rating", order="ascending")],
+            as_=["segment_start", "segment_end"],
+        )
+        .mark_bar(orient="vertical")
         .encode(
             x=alt.X(
-                "period:N",
-                sort=sorted(grouped["period"].unique()),
-                title=interval,
-                axis=alt.Axis(labelAngle=-35),
+                "window_start:T",
+                title="Review event time (UTC)",
+                scale=alt.Scale(type="utc", nice=False),
+                axis=time_axis,
             ),
-            y=alt.Y("Mentions:Q", title="Feedback Count"),
+            x2=alt.X2("window_end:T"),
+            y=alt.Y("segment_end:Q", title="Review Count"),
+            y2=alt.Y2("segment_start:Q"),
             color=alt.Color(
-                "sentiment_label:N",
+                "Rating:N",
                 scale=alt.Scale(
-                    domain=["Positive", "Negative", "Neutral"],
-                    range=[GREEN, RED, GRAY],
+                    domain=rating_labels,
+                    range=["#CBD5E1", "#93C5FD", "#60A5FA", BLUE, DARK_BLUE],
                 ),
-                legend=alt.Legend(title="Sentiment"),
+                legend=alt.Legend(title="Rating"),
             ),
-            tooltip=["period", "sentiment_label", "Mentions"],
+            tooltip=[
+                alt.Tooltip("window_start_utc:N", title="Window start (UTC)"),
+                alt.Tooltip("window_end_utc:N", title="Window end (UTC)"),
+                alt.Tooltip("review_count:Q", title="Total reviews", format=",d"),
+                *[alt.Tooltip(f"{label}:Q", format=",d") for label in rating_labels],
+            ],
         )
-        .properties(
-            title=chart_title,
-            height=400,
-        )
+        .properties(height=300)
     )
 
     st.altair_chart(chart, use_container_width=True)
-
-    st.caption(
-        "Quarterly aggregation is selected by default to reduce visual crowding. "
-        "The chart uses stored feedback event timestamps."
-    )
 
 
 # ============================================================
@@ -482,8 +686,6 @@ def render_product_intelligence(product: dict):
                 "review_id": 1,
                 "parent_asin": 1,
                 "rating": 1,
-                "stars": 1,
-                "overall": 1,
                 "title": 1,
                 "text": 1,
                 "review_text": 1,
@@ -497,18 +699,17 @@ def render_product_intelligence(product: dict):
         )
     )
 
-    review_ids = [
-        review.get("review_id")
-        for review in reviews
-        if review.get("review_id")
-    ]
+    review_ids = {
+        review_id for review in reviews
+        if isinstance(review_id := review.get("review_id"), str) and review_id.strip()
+    }
 
     feedback = []
 
     if review_ids:
         feedback = list(
             feedback_collection.find(
-                {"review_id": {"$in": review_ids}},
+                {"parent_asin": parent_asin, "review_id": {"$in": sorted(review_ids)}},
                 {
                     "_id": 0,
                     "review_id": 1,
@@ -525,10 +726,9 @@ def render_product_intelligence(product: dict):
             )
         )
 
-    reviews_df = pd.DataFrame(reviews)
     feedback_df = pd.DataFrame(feedback)
-
     feature_df = _prepare_feature_feedback(feedback_df)
+    recurring_features = _summarize_recurring_features(feature_df)
 
     # --------------------------------------------------------
     # PAGE STYLING
@@ -558,13 +758,21 @@ def render_product_intelligence(product: dict):
             margin-bottom: 0;
         }}
 
+        .metric-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+            grid-auto-rows: 1fr;
+            gap: 12px;
+        }}
+
         .metric-card {{
             background: #FFFFFF;
             border: 1px solid #DCE6F5;
             border-top: 4px solid {BLUE};
             border-radius: 12px;
-            padding: 18px;
+            padding: 14px 16px;
             min-height: 115px;
+            overflow-wrap: anywhere;
             box-shadow: 0 2px 8px rgba(37, 99, 235, 0.05);
         }}
 
@@ -585,6 +793,23 @@ def render_product_intelligence(product: dict):
             color: {GRAY};
             font-size: 12px;
             margin-top: 4px;
+        }}
+
+        .sentiment-breakdown {{
+            list-style: none;
+            padding: 0;
+            margin: 0;
+            display: grid;
+            gap: 4px;
+            color: #334155;
+        }}
+
+        .sentiment-swatch {{
+            display: inline-block;
+            width: 9px;
+            height: 9px;
+            margin-right: 8px;
+            border-radius: 50%;
         }}
 
         .product-header {{
@@ -632,43 +857,36 @@ def render_product_intelligence(product: dict):
     st.markdown("## Product Overview")
 
     # No image placeholder: keep the product overview content full-width.
-    st.markdown(
-            f"""
-            <div class="product-header">
-                <div class="product-title">{html.escape(product_title)}</div>
-                <div style="color:{GRAY};font-size:14px;">
-                    {html.escape(brand)} · {html.escape(product_type)}
-                </div>
-                <div class="product-id">
-                    Product ID: {html.escape(str(parent_asin))}
-                </div>
-                <div class="product-description">
-                    {html.escape(description)}
-                </div>
+    st.html(
+        f"""
+        <div class="product-header">
+            <div class="product-title">{html.escape(product_title)}</div>
+            <div style="color:{GRAY};font-size:14px;">
+                {html.escape(brand)} · {html.escape(product_type)}
             </div>
-            """,
-        unsafe_allow_html=True,
+            <div class="product-id">
+                Product ID: {html.escape(str(parent_asin))}
+            </div>
+            <div class="product-description">
+                {html.escape(description)}
+            </div>
+        </div>
+        """
     )
 
     # --------------------------------------------------------
     # RATING AND PRODUCT METRICS
     # --------------------------------------------------------
 
-    rating_field = None
-
-    if not reviews_df.empty:
-        for candidate in ["rating", "stars", "overall"]:
-            if candidate in reviews_df.columns:
-                rating_field = candidate
-                break
-
-    ratings = pd.Series(dtype=float)
-
-    if rating_field:
-        ratings = pd.to_numeric(
-            reviews_df[rating_field],
-            errors="coerce",
-        ).dropna()
+    ratings = pd.Series(
+        [
+            rating for review in reviews
+            if isinstance(rating := review.get("rating"), int)
+            and not isinstance(rating, bool)
+            and 1 <= rating <= 5
+        ],
+        dtype="int64",
+    )
 
     average_rating = (
         float(ratings.mean())
@@ -676,46 +894,26 @@ def render_product_intelligence(product: dict):
         else None
     )
 
-    distinct_customers = (
-        reviews_df["user_id"].nunique()
-        if not reviews_df.empty and "user_id" in reviews_df.columns
-        else 0
+    distinct_customers = len(
+        {
+            user_id.strip() for review in reviews
+            if isinstance(user_id := review.get("user_id"), str) and user_id.strip()
+        }
     )
 
-    feature_count = (
-        feature_df["feature_normalized"].nunique()
-        if not feature_df.empty
-        else 0
-    )
-
-    positive_count = (
-        int((feature_df["sentiment_label"] == "Positive").sum())
-        if not feature_df.empty
-        else 0
-    )
-
-    negative_count = (
-        int((feature_df["sentiment_label"] == "Negative").sum())
-        if not feature_df.empty
-        else 0
-    )
-
-    metric_cols = st.columns(5)
-
-    with metric_cols[0]:
-        _metric_card("Average Rating", f"{average_rating:.2f}/5" if average_rating is not None else "N/A")
-
-    with metric_cols[1]:
-        _metric_card("Total Reviews", len(reviews))
-
-    with metric_cols[2]:
-        _metric_card("Total Feedback", len(feedback))
-
-    with metric_cols[3]:
-        _metric_card("Distinct Customers", distinct_customers)
-
-    with metric_cols[4]:
-        _metric_card("Features Identified", feature_count)
+    _render_metric_cards([
+        ("Average Rating", f"{average_rating:.2f}/5" if average_rating is not None else "N/A", None),
+        ("Total Reviews", len(reviews), None),
+        ("Total Feedback", len(feedback), None),
+        ("Distinct Customers", distinct_customers, None),
+        ("Extracted Feature Opinions", len(feature_df), None),
+        (
+            "Recurring Features",
+            len(recurring_features),
+            "Only features with at least two feedback mentions are displayed.",
+        ),
+    ])
+    _render_product_sentiment_overview(parent_asin, feedback, feature_df)
 
     # --------------------------------------------------------
     # RATING DISTRIBUTION
@@ -760,7 +958,7 @@ def render_product_intelligence(product: dict):
     # FEATURE SENTIMENT ANALYSIS
     # --------------------------------------------------------
 
-    _render_feature_sentiment(feature_df)
+    _render_feature_sentiment(recurring_features)
 
     st.divider()
 
@@ -768,26 +966,27 @@ def render_product_intelligence(product: dict):
     # FEATURE IMPORTANCE AND CUSTOMER INTEREST
     # --------------------------------------------------------
 
-    _render_feature_importance(feature_df)
+    _render_feature_importance(recurring_features)
+
+    st.divider()
+
+    _render_sentiment_trends(parent_asin, feedback, feature_df, recurring_features)
 
     st.divider()
 
     # --------------------------------------------------------
-    # SENTIMENT TRENDS
+    # SPARK EVENT-TIME ANALYSIS
     # --------------------------------------------------------
 
-    _render_sentiment_trends(feedback_df, feature_df)
+    _render_review_activity(parent_asin)
 
     st.divider()
 
     # --------------------------------------------------------
-    # GENERAL PRODUCT FEEDBACK
+    # AI PRODUCT REPORT
     # --------------------------------------------------------
 
-    _section_title(
-        "General Product Feedback",
-        "Overall customer feedback that is not associated with a specific feature.",
-    )
+    _section_title("AI Product Report")
 
     render_llm_reports(parent_asin)
 
