@@ -97,13 +97,14 @@ private[reviewlens] object SparkSqlSnapshot {
     snapshot
   }
 
-  def read(store: Store)(consume: (String, InputStream) => Unit): String = {
+  def read(store: Store, expectedSnapshot: Option[String] = None)(consume: (String, InputStream) => Unit): String = {
     val manifest = store.latestManifest().getOrElse(throw new Missing)
     verify(manifest.metadata != null && manifest.metadata.getString(Kind) == "manifest",
       "Invalid Spark SQL GridFS manifest metadata")
     val snapshot = manifest.metadata.getString(SnapshotId)
     verify(snapshot != null && scala.util.Try(UUID.fromString(snapshot).toString == snapshot).getOrElse(false)
       && manifest.length == 65, "Invalid Spark SQL GridFS snapshot identity or manifest length")
+    verify(expectedSnapshot.forall(_ == snapshot), "Latest Spark SQL GridFS snapshot does not match the expected run")
     val fingerprint = Using.resource(store.open(manifest.id)) { input =>
       val line = new String(input.readNBytes(66), UTF_8)
       verify(line.matches("[0-9a-f]{64}\n"), "Invalid Spark SQL GridFS manifest fingerprint")

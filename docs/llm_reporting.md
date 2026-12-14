@@ -98,12 +98,9 @@ The audit establishes structural correctness and reproduces all 50 current order
 
 The local historical orchestrator at `scripts/run-historical.sh` is specific to the verified 1,000-review starting boundary. It preserves the existing Spark checkpoint and requires a complete drain before Spark SQL runs. Use the standalone reporting command above for reporting-only checks or recovery on a completed historical snapshot.
 
-## Runner compatibility follow-up
+## Runner snapshot verification
 
-- **Historical runner** (`scripts/run-historical.sh`). Replace the local manifest freshness check with verification of the complete `spark_sql_snapshots` snapshot published by that run. Keep the existing spool, checkpoint, and drain checks.
-- **Demo runner** (`scripts/demo_runner.py` on `shell-script`). Use the same run-specific GridFS snapshot verification before one-shot reporting. Keep its dashboard analytics publication checks and `--skip-llm` behavior. Its existing non-deleting-publisher safeguard still requires compatible dashboard analytics publishers.
-
-Both runners should confirm the publishing job succeeded and identify the new snapshot by its published ID. Keep the feedback writers stopped as documented above. The reporting job independently validates the snapshot against MongoDB feedback at startup.
+Both runners verify the latest `spark_sql_snapshots` publication against the UUID logged by their successful Spark SQL job. They use the reporting job’s Scala validator to check the snapshot and match it to MongoDB feedback. Reporting startup checks the same UUID again. Keep the feedback writers stopped through verification and reporting. The demo also verifies each dashboard publication and supports `--skip-llm`.
 
 ## Verification
 

@@ -29,14 +29,14 @@ private[llm] object SparkGridFSStatistics {
         }
       }
     }
-    load(() => SparkSqlSnapshot.usingStore(env)(read),
+    load(() => SparkSqlSnapshot.usingStore(env)(store => read(store, env.get("SPARKSQL_EXPECTED_SNAPSHOT_ID"))),
       () => FeedbackSnapshot.fingerprint(client, env, observe),
       () => membership.iterator.map { case (product, ids) => product -> ids.toSet }.toMap)
   }
 
-  def read(store: SparkSqlSnapshot.Store): (String, Map[ReportScope, ReportStatistics]) = {
+  def read(store: SparkSqlSnapshot.Store, expectedSnapshot: Option[String] = None): (String, Map[ReportScope, ReportStatistics]) = {
     val aggregates = new Aggregates
-    val fingerprint = SparkSqlSnapshot.read(store) { (group, input) =>
+    val fingerprint = SparkSqlSnapshot.read(store, expectedSnapshot) { (group, input) =>
       if (Aggregates.Headers.contains(group))
         aggregates.add(group, new InputStreamReader(input, UTF_8))
     }

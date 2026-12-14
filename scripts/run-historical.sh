@@ -312,10 +312,12 @@ run_stage() {
   wait "$stage_pid" || die "$stage failed."
   stage_pid=
 }
-touch "$run/analytics-start"
 run_stage analytics 'runMain reviewlens.analytics.SparkSQLAnalytics'
-manifest="$SPARKSQL_OUTPUT_PATH/_reviewlens_feedback_snapshot"
-[[ -s $manifest && $manifest -nt $run/analytics-start ]] && grep -Eq '^[0-9a-f]{64}$' "$manifest" ||
-  die "Spark SQL did not publish a verified feedback export."
+publication=$(sed -n '/^Spark SQL GridFS snapshot published: /p' "$run/analytics.log")
+[[ $publication =~ ^Spark\ SQL\ GridFS\ snapshot\ published:\ ([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$ ]] ||
+  die "Spark SQL did not log exactly one valid published GridFS snapshot ID."
+export SPARKSQL_EXPECTED_SNAPSHOT_ID=${BASH_REMATCH[1]}
+run_stage snapshot-verification 'runMain reviewlens.llm.VerifySparkSqlSnapshot'
+export LLM_MIN_NEW_FEEDBACK=100
 run_stage reporting 'runMain reviewlens.llm.LlmReportJob --once'
 echo "Historical pipeline complete. Logs: $run"
