@@ -1,3 +1,4 @@
+
 package reviewlens.analytics
 
 import com.mongodb.client.MongoClients
@@ -5,9 +6,11 @@ import com.mongodb.client.gridfs.GridFSBucket
 import com.mongodb.client.gridfs.GridFSBuckets
 import com.mongodb.client.gridfs.model.GridFSUploadOptions
 import org.bson.Document
+import org.bson.types.ObjectId
 
 import java.io.File
 import java.io.FileInputStream
+import scala.collection.mutable.ArrayBuffer
 
 object GridFSAnalyticsWriter {
 
@@ -43,16 +46,87 @@ object GridFSAnalyticsWriter {
       )
     }
 
+    val csvFiles = getCsvFiles(directory)
+
+    if (csvFiles.isEmpty) {
+      throw new RuntimeException(
+        s"No CSV files found in: $localDirectory"
+      )
+    }
+
     val mongoClient = MongoClients.create(mongoUri)
 
     try {
       val database = mongoClient.getDatabase(databaseName)
+      val bucket: GridFSBucket = GridFSBuckets.create(database)
 
-      // Use the default GridFS bucket: fs.files and fs.chunks
-      val bucket: GridFSBucket =
-        GridFSBuckets.create(database)
+      val uploadedIds = ArrayBuffer[ObjectId]()
 
-      // Delete previous files belonging to this analytics output
+      // Upload new files first. Keep previous results untouched.
+      try {
+        csvFiles.foreach { file =>
+
+          val relativeFilePath = directory.toPath
+            .relativize(file.toPath)
+            .toString
+            .replace(File.separator, "/")
+
+          val metadata = new Document()
+            .append("analytics_name", analyticsName)
+            .append(
+              "relative_path",
+              s"$analyticsName/$relativeFilePath"
+            )
+            .append("content_type", "text/csv")
+
+          val options = new GridFSUploadOptions()
+            .metadata(metadata)
+
+          val inputStream = new FileInputStream(file)
+
+          try {
+            val uploadedId = bucket.uploadFromStream(
+              file.getName,
+              inputStream,
+              options
+            )
+
+            uploadedIds += uploadedId
+
+            println(
+              s"Uploaded ${file.getName} to MongoDB GridFS"
+            )
+          } finally {
+            inputStream.close()
+          }
+        }
+
+        println(
+          s"All new files uploaded successfully. Total: ${uploadedIds.size}"
+        )
+
+      } catch {
+        case error: Exception =>
+          // Remove only the partially uploaded new files.
+          uploadedIds.foreach { id =>
+            try {
+              bucket.delete(id)
+            } catch {
+              case cleanupError: Exception =>
+                println(
+                  s"Warning: Failed to clean up uploaded file $id: " +
+                    cleanupError.getMessage
+                )
+            }
+          }
+
+          throw new RuntimeException(
+            s"Upload failed for $analyticsName. Previous results were preserved.",
+            error
+          )
+      }
+
+      // Delete old files only after all new files were uploaded successfully.
       val oldFiles = bucket
         .find(new Document("metadata.analytics_name", analyticsName))
         .iterator()
@@ -60,52 +134,17 @@ object GridFSAnalyticsWriter {
       try {
         while (oldFiles.hasNext) {
           val oldFile = oldFiles.next()
-          bucket.delete(oldFile.getObjectId)
+
+          if (!uploadedIds.contains(oldFile.getObjectId)) {
+            bucket.delete(oldFile.getObjectId)
+          }
         }
       } finally {
         oldFiles.close()
       }
 
-      // Include CSV files inside nested directories
-      val csvFiles = getCsvFiles(directory)
-
-      csvFiles.foreach { file =>
-
-        val relativeFilePath = directory.toPath
-          .relativize(file.toPath)
-          .toString
-          .replace(File.separator, "/")
-
-        val metadata = new Document()
-          .append("analytics_name", analyticsName)
-          .append(
-            "relative_path",
-            s"$analyticsName/$relativeFilePath"
-          )
-          .append("content_type", "text/csv")
-
-        val options = new GridFSUploadOptions()
-          .metadata(metadata)
-
-        val inputStream = new FileInputStream(file)
-
-        try {
-          bucket.uploadFromStream(
-            file.getName,
-            inputStream,
-            options
-          )
-
-          println(
-            s"Uploaded ${file.getName} to MongoDB GridFS"
-          )
-        } finally {
-          inputStream.close()
-        }
-      }
-
       println(
-        s"Analytics '$analyticsName' uploaded successfully. " +
+        s"Analytics '$analyticsName' replaced successfully. " +
           s"Total CSV files: ${csvFiles.size}"
       )
 

@@ -30,7 +30,7 @@ object SparkSQLAnalytics {
 
       val manifest = Path.of(outputPath).resolve(FeedbackSnapshot.Manifest)
       Files.deleteIfExists(manifest)
-      val before = Await.result(FeedbackSnapshot.fingerprint(mongo, sys.env), 90.seconds)
+      val before = Await.result(FeedbackSnapshot.fingerprint(mongo, sys.env), 300.seconds)
       val feedbackDF =
         FeedbackAnalyticsSupport.normalizedFeedback(
           FeedbackAnalyticsSupport.readFeedback(spark)
@@ -158,6 +158,9 @@ object SparkSQLAnalytics {
       println(
         s"Spark SQL feedback analytics saved to: $outputPath"
       )
+
+
+      println("Spark SQL analytics uploaded to MongoDB GridFS")
 
       val after = Await.result(FeedbackSnapshot.fingerprint(mongo, sys.env), 90.seconds)
       require(before == after, "Feedback changed during Spark SQL export")

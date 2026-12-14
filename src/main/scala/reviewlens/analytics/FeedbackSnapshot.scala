@@ -32,7 +32,7 @@ private[reviewlens] object FeedbackSnapshot {
     digest.update(s"${source.namespace.getFullName}\n".getBytes(UTF_8))
     source.find().sort(Sorts.ascending("_id")).projection(Projections.include("_id", "feedback_id",
       "parent_asin", "feature_normalized", "feedback_type", "sentiment", "opinion", "source_text", "event_timestamp"))
-      .maxTime(60, TimeUnit.SECONDS).foldLeft(digest) { (hash, row) =>
+      .maxTime(180, TimeUnit.SECONDS).foldLeft(digest) { (hash, row) =>
         observe(row)
         val bytes = row.toJson().getBytes(UTF_8)
         hash.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
