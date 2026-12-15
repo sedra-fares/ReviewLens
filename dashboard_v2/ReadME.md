@@ -1,52 +1,27 @@
-## Streamlit Dashboard
+# ReviewLens dashboard
 
-ReviewLens includes an interactive Streamlit dashboard for exploring customer reviews, product feedback, and stored analytics results by brand and product.
+The Streamlit dashboard presents product metadata, review and feedback counts, sentiment trends, 90-day rating windows, approximate analytics, and the latest stored product reports and linked issues.
 
-### Dashboard Features
+## Run locally
 
-- **Brand and Product Overview:** Compare review and feedback totals. The product overview also shows average rating, exact distinct customers, extracted feature opinions, and recurring features.
-- **Product Sentiment:** View Overall, Feature, or General feedback sentiment. Extracted feature totals and aggregate sentiment include singletons. Individual feature charts and selectors require at least two mentions.
-- **Sentiment Trends:** Group MongoDB feedback into weekly, monthly, or quarterly periods for a product or a recurring feature.
-- **Spark Event-Time Analytics:** View review volume and rating distribution from stored 90-day windows in `reviewlens.review_windows`. The configured watermark is seven days.
-- **AI Product Report:** Read the latest stored report, its snapshot and evidence counts, and its linked issues. The dashboard does not generate reports.
-- **CMS and HLL:** View precomputed results and evaluation metrics when the corresponding CSV outputs are available.
+1. From the repository root, activate a Python 3.11 environment and run `python -m pip install -r requirements.txt`.
+2. Restore the local product catalog at `data/processed/products.jsonl`. See [dataset preparation](../tasks/data_preparation.md).
+3. Set `MONGODB_URI` in the root `.env` or process environment. The root dotenv file overrides matching process variables. Alternatively, use `MONGO_URI` and optionally `MONGO_DATABASE` in an ignored `.streamlit/secrets.toml`. Use the shared `reviewlens` database for the integrated deployment, including its event-time and GridFS data. Use your own authorized read account.
+4. Run:
 
-### Running the Dashboard Locally
+   ```sh
+   python -m streamlit run dashboard_v2/app.py
+   ```
 
-#### 1. Install Dependencies
+Open `http://localhost:8501`. Keep credentials in local configuration.
 
-Make sure Python is installed, then install the required dashboard dependencies:
+## Data sources
 
-```bash
-pip install -r requirements.txt
-```
+| Source | Dashboard use |
+|---|---|
+| Local `products.jsonl` | Brand and product navigation, metadata, original Amazon ratings, and images |
+| Atlas `reviews`, `feedback`, and `review_windows` | Product counts, extracted opinions, sentiment, and historical rating distributions |
+| Atlas default GridFS bucket | Product CMS counts and feature HLL estimates. The dashboard calculates accuracy summaries from the plotted result rows. |
+| Atlas `feature_reports` and `issues` | Latest versioned product report and linked issues |
 
-#### 2. Configure MongoDB
-
-The dashboard requires access to the ReviewLens MongoDB database.
-
-Configure your MongoDB connection URI and database name using the environment variables expected by the dashboard.
-
-Each team member should use their own authorized MongoDB connection configuration. Do not share or commit credentials.
-
-#### 3. Run the Dashboard
-
-From the repository root, run:
-
-```bash
-streamlit run dashboard/app.py
-```
-
-The dashboard will open in your browser at:
-
-```text
-http://localhost:8501
-```
-
-If the page does not open automatically, copy the URL printed in the terminal and open it in your browser.
-
-### Notes
-
-- Ensure MongoDB is accessible before running the dashboard.
-- Make sure the required datasets and analytics outputs are available.
-- Each team member must install the required dependencies and configure their local environment.
+Dashboard-only use requires the local catalog and read access to existing Atlas data. See the [project setup](../README.md#full-pipeline) for generating analytics and reports.

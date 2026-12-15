@@ -239,7 +239,7 @@ Reprocessing the same Kafka messages produced no additional MongoDB review docum
 
 These are theoretical replay durations for 24,336 reviews, excluding additional overhead.
 
-The default rate of three reviews per second provides an initial testing baseline. The sustainable end-to-end rate will be determined through throughput, latency, Kafka backlog, NLP inference, and database performance evaluation.
+Three reviews per second was the nominal rate in the historical integration. The recorded measurements cover specific workloads and do not establish maximum sustainable throughput.
 
 ## 11. Known Limitations
 
@@ -249,14 +249,14 @@ The default rate of three reviews per second provides an initial testing baselin
 - Kafka guarantees ordering within partitions, not across the entire topic.
 - Synchronous delivery prioritizes reliability over maximum throughput.
 - Some malformed configuration values may cause errors before the main exception handler executes.
-- Full-dataset streaming performance has not yet been evaluated.
+- The [historical run](../docs/llm_reporting.md#full-historical-production-run-on-13-december-2026) measured full-dataset replay at the configured rate. Maximum sustainable integrated throughput is unverified.
 
-## 12. Status and Next Steps
+## 12. Integrated pipeline
 
 **Status: Completed and tested.**
 
 The producer successfully integrates with Kafka, Spark Structured Streaming, product metadata enrichment, and MongoDB storage.
 
-The next stages include event-time processing, windowing, watermarking, NLP integration, and full-pipeline performance evaluation.
+Kafka supplies both the [NLP and enrichment consumer](spark_streaming.md) and the independent [event-time consumer](event_time_streaming.md). The [demo runner](../docs/live_demo.md) coordinates startup and verifies both committed offsets.
 
 See [Spark Structured Streaming](spark_streaming.md) for integration details.

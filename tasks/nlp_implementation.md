@@ -125,7 +125,7 @@ Copy the models from the team's approved private archive, checking the stored ha
 | `REVIEWLENS_STREAM_SINK` | `mongodb` for integrated NLP and Atlas storage. Use `local-json` for local output. |
 | `REVIEWLENS_FEATURE_ALIASES` | Optional path to a UTF-8 alias-to-canonical TSV that replaces the bundled dictionary |
 
-The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. Model revisions are listed above.
+The pinned graphs consist of `encoder.onnx`, `initial.onnx`, `step.onnx`, `metadata.json` and `prompt.json`. Restore the tokenizer JSON separately and keep the Amazon classifier's model file, `metadata/`, and `fields/` together. From the repository root, `shasum -a 256 -c docs/runtime-assets.sha256` verifies the default restored paths against the team copies. The manifest also covers the prepared datasets and three demo cohorts. Use the archive's manifest when restoring to alternate paths.
 
 ## Rebuild T5 assets
 
@@ -198,8 +198,8 @@ For the optional `local-json` sink, set `REVIEWLENS_NLP_OUTPUT` to a fresh scrat
 
 Lana owns the prepared review and product catalog inputs. Preserve the 11-field producer contract, deterministic review IDs, `parent_asin`, and UTC event time. Spark adds metadata from the catalog, so the producer continues sending the original review schema.
 
-Aya consumes the Atlas `reviews` and `feedback` collections. Join on `review_id`, count distinct `review_id` for reviews and distinct `feedback_id` for feedback, and use `feedback_type` to distinguish feature evidence from review-level sentiment. See the [data contract](../docs/data_schema.md#84-mongodb-storage) and [write and recovery behavior](../docs/architecture.md#48-mongodb-storage).
+The analytics jobs and dashboard consume the Atlas `reviews` and `feedback` collections. Join on `review_id`, count distinct `review_id` for reviews and distinct `feedback_id` for feedback, and use `feedback_type` to distinguish feature evidence from review-level sentiment. See the [data contract](../docs/data_schema.md#84-mongodb-storage) and [write and recovery behavior](../docs/architecture.md#48-mongodb-storage).
 
 For cutover, Lana should confirm the `reviews` topic, input catalog coverage, starting offsets, and the fresh NLP checkpoint before producer startup. Aya should stop any legacy replacement writer, verify collection permissions and indexes, and decide which legacy reviews need an approved backfill. Use the [Atlas cutover checks](mongodb_setup.md#cutover-checks).
 
-When either review-level inference status is `inference_failure`, previously stored feedback may remain alongside a newly produced fallback record. Treat that review's feedback as potentially historical or mixed across attempts. The feedback schema has no attempt ID or freshness flag, so downstream consumers needing current-attempt-only results should exclude failed-status reviews from that view. Atlas product catalog storage and integration of Spark SQL, event-time windows, CMS/HLL, reports, and the dashboard remain open.
+When either review-level inference status is `inference_failure`, previously stored feedback may remain alongside a newly produced fallback record. Treat that review's feedback as potentially historical or mixed across attempts. The feedback schema has no attempt ID or freshness flag, so downstream consumers needing current-attempt-only results should exclude failed-status reviews from that view. The product catalog remains local. See the [submission architecture](../docs/architecture.md#32-batch-analytics-and-dashboard) for the integrated analytics, reporting, and dashboard paths.
