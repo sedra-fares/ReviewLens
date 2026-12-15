@@ -3,6 +3,7 @@ package reviewlens.analytics
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions._
+import reviewlens.analytics.FeedbackAnalyticsSupport._
 
 object HLLAnalytics {
 
@@ -22,15 +23,7 @@ object HLLAnalytics {
         "data/analytics/hll_feedback_results"
       )
 
-      val feedbackDF =
-        FeedbackAnalyticsSupport
-          .normalizedFeedback(
-            FeedbackAnalyticsSupport.readFeedback(spark)
-          )
-          .filter(
-            col("user_id").isNotNull &&
-              trim(col("user_id")) =!= ""
-          )
+      val feedbackDF = hllFeedback(normalizedFeedback(readFeedback(spark)))
 
       // Feature-specific feedback
       val featureFeedback =
@@ -40,19 +33,12 @@ object HLLAnalytics {
 
       val featureHllResults =
         featureFeedback
-          .groupBy(
-            "parent_asin",
-            "feature_normalized",
-            "sentiment_normalized"
-          )
+          .groupBy(FeatureKeys.map(col): _*)
           .agg(
-            countDistinct("user_id")
+            hllExactCount
               .alias("exact_distinct_users"),
 
-            approx_count_distinct(
-              "user_id",
-              0.05
-            ).alias("hll_estimated_users")
+            hllEstimatedCount.alias("hll_estimated_users")
           )
           .withColumnRenamed(
             "sentiment_normalized",
@@ -86,18 +72,12 @@ object HLLAnalytics {
 
       val generalHllResults =
         generalFeedback
-          .groupBy(
-            "parent_asin",
-            "sentiment_normalized"
-          )
+          .groupBy(GeneralKeys.map(col): _*)
           .agg(
-            countDistinct("user_id")
+            hllExactCount
               .alias("exact_distinct_users"),
 
-            approx_count_distinct(
-              "user_id",
-              0.05
-            ).alias("hll_estimated_users")
+            hllEstimatedCount.alias("hll_estimated_users")
           )
           .withColumnRenamed(
             "sentiment_normalized",

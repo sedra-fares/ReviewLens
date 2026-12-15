@@ -7,6 +7,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.util.sketch.CountMinSketch
+import reviewlens.analytics.FeedbackAnalyticsSupport._
 
 object CountMinSketchAnalytics {
 
@@ -32,44 +33,18 @@ object CountMinSketchAnalytics {
         )
 
       // Keep only feature-specific feedback
-      val featureFeedback =
-        FeedbackAnalyticsSupport
-          .featureFeedback(feedbackDF)
-          .withColumn(
-            "cms_key",
-            concat_ws(
-              "\u001f",
-              col("parent_asin"),
-              col("feature_normalized"),
-              col("sentiment_normalized")
-            )
-          )
+      val featureFeedback = cmsFeedback(feedbackDF)
 
       // Exact frequency per product + feature + sentiment
       val exactCounts = featureFeedback
-        .groupBy(
-          "parent_asin",
-          "feature_normalized",
-          "sentiment_normalized",
-          "cms_key"
-        )
+        .groupBy(CmsKeys.map(col): _*)
         .agg(
-          count("feedback_id")
+          cmsExactCount
             .alias("exact_feedback_count")
         )
 
       // Build CMS distributedly using Spark's aggregate function
-      val sketchBytes = featureFeedback
-        .agg(
-          count_min_sketch(
-            col("cms_key"),
-            lit(0.001),
-            lit(0.99),
-            lit(42)
-          ).alias("cms_bytes")
-        )
-        .head()
-        .getAs[Array[Byte]]("cms_bytes")
+      val sketchBytes = cmsSketch(featureFeedback)
 
       // Broadcast only the compact serialized sketch
       val broadcastSketch =
